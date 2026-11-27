@@ -56,6 +56,14 @@
 #include <components/esm3/loadcrea.hpp>
 #include <components/esm3/loadench.hpp>
 #include <components/esm3/loadrace.hpp>
+#include <components/debug/debuglog.hpp>
+#include <components/eldencombat/nativeattack.hpp>
+#include <components/eldencombat/animations.hpp>
+#include <components/eldencombat/bow.hpp>
+#include <components/eldencombat/guard.hpp>
+#include <components/eldencombat/locomotion.hpp>
+#include <components/eldencombat/spellcasting.hpp>
+#include <components/eldencombat/throwing.hpp>
 #include <components/esm3/loadsoun.hpp>
 #include <components/esm3/loadstat.hpp>
 #include <components/misc/mathutil.hpp>
@@ -67,21 +75,80 @@
 #include <components/sceneutil/textkeymap.hpp>
 #include <components/settings/values.hpp>
 #include <components/vfs/pathutil.hpp>
+#include "../mwrender/camera.hpp"
+#include "../mwbase/inputmanager.hpp"
 
 #include "actorutil.hpp"
 #include "aicombataction.hpp"
 #include "creaturestats.hpp"
 #include "drawstate.hpp"
+#include "combat.hpp"
+#include "eldencombat.hpp"
 #include "movement.hpp"
+#include "movementanimation.hpp"
 #include "npcstats.hpp"
 #include "security.hpp"
 #include "spellcasting.hpp"
+#include "spellutil.hpp"
 #include "weapontype.hpp"
 
 namespace
 {
 
     const ESM::RefId wolfRun = ESM::RefId::stringRefId("WolfRun");
+
+    bool eldenReactionAction(EldenCombat::Action action)
+    {
+        return action >= EldenCombat::Action::GuardHit && action <= EldenCombat::Action::StanceBreak;
+    }
+
+    EldenCombat::SpellGesture eldenSpellGesture(const ESM::MagicEffect& effect)
+    {
+        using Effect = ESM::MagicEffect;
+        using Gesture = EldenCombat::SpellGesture;
+        const auto& id = effect.mId;
+        if (id == Effect::FireDamage)
+            return Gesture::Fire;
+        if (id == Effect::FrostDamage)
+            return Gesture::Frost;
+        if (id == Effect::ShockDamage)
+            return Gesture::Shock;
+        if (effect.mData.mFlags & Effect::Harmful)
+            return Gesture::Spectral; // Neutral gesture for curses and non-elemental attacks.
+        if (id == Effect::RestoreHealth || id == Effect::RestoreMagicka || id == Effect::RestoreFatigue
+            || id == Effect::RestoreAttribute || id == Effect::RestoreSkill || id == Effect::CureCommonDisease
+            || id == Effect::CureBlightDisease || id == Effect::CureCorprusDisease || id == Effect::CurePoison
+            || id == Effect::CureParalyzation || id == Effect::RemoveCurse)
+            return Gesture::Restoration;
+        if (effect.mData.mSchool == ESM::Skill::Conjuration || effect.mData.mSchool == ESM::Skill::Illusion
+            || effect.mData.mSchool == ESM::Skill::Mysticism)
+            return Gesture::Spectral;
+        return Gesture::Support;
+    }
+
+    EldenCombat::SpellGesture eldenSpellGesture(
+        const std::vector<ESM::IndexedENAMstruct>& effects, const MWWorld::ESMStore& store)
+    {
+        // Keep the first effect's native range and choose the dominant effect
+        // within it. A minor secondary effect should not disguise the main cast.
+        EldenCombat::SpellGesture result = EldenCombat::SpellGesture::Generic;
+        float highestCost = -1.f;
+        for (const auto& effect : effects)
+        {
+            if (effect.mData.mRange != effects.front().mData.mRange)
+                continue;
+            const auto* magicEffect = store.get<ESM::MagicEffect>().find(effect.mData.mEffectID);
+            const float cost = MWMechanics::calcEffectCost(effect.mData, magicEffect);
+            if (cost > highestCost)
+            {
+                highestCost = cost;
+                result = eldenSpellGesture(*magicEffect);
+                if (result == EldenCombat::SpellGesture::Restoration && effect.mData.mArea > 0)
+                    result = EldenCombat::SpellGesture::RestorationArea;
+            }
+        }
+        return result;
+    }
 
     std::string_view getBestAttack(const ESM::Weapon* weapon)
     {
@@ -409,6 +476,46 @@ namespace MWMechanics
             return;
         const auto world = MWBase::Environment::get().getWorld();
         auto& stats = charClass.getCreatureStats(mPtr);
+        const auto& combat = stats.getEldenCombat();
+        if (mEldenCombatActive && eldenReactionAction(combat.action()))
+        {
+            if (mEldenAnimationAction == combat.action() && mEldenAnimationSequence == combat.sequence())
+                return;
+            resetCurrentHitState();
+            const bool knockdown = combat.action() == EldenCombat::Action::Knockdown
+                || combat.action() == EldenCombat::Action::GuardBreak
+                || combat.action() == EldenCombat::Action::StanceBreak;
+            const bool block = combat.action() == EldenCombat::Action::GuardHit;
+            stats.setKnockedDown(knockdown);
+            stats.setHitRecovery(!knockdown && !block);
+            stats.setBlock(false);
+            mHitState = knockdown ? CharState_KnockDown : (block ? CharState_Block : CharState_Hit);
+            mCurrentHit = hitStateToAnimGroup(mHitState);
+            if (!knockdown && !block)
+                mCurrentHit = chooseRandomGroup(mCurrentHit);
+            if (mEldenGuardAnimation)
+            {
+                mAnimation->disable("shield");
+                mEldenGuardAnimation = false;
+            }
+            const std::string_view start = block ? "block start" : "start";
+            const std::string_view stop = block ? "block stop" : "stop";
+            const float from = mAnimation->getTextKeyTime(mCurrentHit + ": " + std::string(start));
+            const float to = mAnimation->getTextKeyTime(mCurrentHit + ": " + std::string(stop));
+            const float seconds = std::max(1.f / 60.f, combat.definition().mDuration / EldenCombat::AnimationFps);
+            if (mAnimation->hasAnimation(mCurrentHit))
+                playBlendedAnimation(mCurrentHit, knockdown ? Priority_Knockdown : Priority_Hit,
+                    MWRender::BlendMask_All, false, to > from ? (to - from) / seconds : 1.f,
+                    start, stop, 0.f, 0);
+            return;
+        }
+        if (mEldenCombatActive && eldenReactionAction(mEldenAnimationAction))
+        {
+            resetCurrentHitState();
+            stats.setKnockedDown(false);
+            stats.setHitRecovery(false);
+            stats.setBlock(false);
+        }
         bool knockout = stats.getFatigue().getCurrent() < 0 || stats.getFatigue().getBase() == 0;
         bool recovery = stats.getHitRecovery();
         bool knockdown = stats.getKnockedDown();
@@ -964,6 +1071,15 @@ namespace MWMechanics
                     bool useRelativeDuration = weaponClass == ESM::WeaponType::Ranged;
                     mAnimation->setWeaponGroup(mCurrentWeapon, useRelativeDuration);
                 }
+                else if (mWeaponTypeId == ESM::WeaponType::HandToHand)
+                {
+                    // A loaded actor may have only an off-hand weapon drawn.
+                    // Its attachment uses the same draw state as the right slot.
+                    const auto& inventory = cls.getInventoryStore(mPtr);
+                    const auto left = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+                    if (left != inventory.end() && left->getType() == ESM::Weapon::sRecordId)
+                        mAnimation->showWeapons(true);
+                }
 
                 mAnimation->showCarriedLeft(updateCarriedLeftVisible(mWeaponTypeId));
             }
@@ -1091,6 +1207,11 @@ namespace MWMechanics
         }
 
         std::string_view action = evt.substr(groupname.size() + 2);
+        // The simulation owns melee hit windows, including several hits in one swing.
+        // Keep equip, sound, and projectile text keys in the normal animation pipeline.
+        if (mEldenMeleeActive && (action == "chop hit" || action == "slash hit" || action == "thrust hit"
+            || action == "hit" || (isRandomAttackAnimation(groupname) && action == "start")))
+            return;
         if (action == "equip attach")
         {
             if (groupname == "shield")
@@ -1191,6 +1312,18 @@ namespace MWMechanics
         // type.
         else if (groupname == "spellcast" && action == mAttackType + " release")
         {
+            if (mCanCast && mEldenCastingItemId)
+            {
+                // Inventory selection can change while a cast is paused in
+                // the menu. Never release or consume a different enchanted item.
+                const auto& cls = mPtr.getClass();
+                const auto& inventory = cls.getContainerStore(mPtr);
+                const auto selected = inventory.getSelectedEnchantItem();
+                mCanCast = cls.getCreatureStats(mPtr).getSpells().getSelectedSpell().empty()
+                    && selected != inventory.end() && selected->getCellRef().getCount() > 0
+                    && selected->getCellRef().getRefNum() == *mEldenCastingItemId;
+            }
+            mEldenCastingItemId.reset();
             if (mCanCast)
                 MWBase::Environment::get().getWorld()->castSpell(mPtr, mCastingScriptedSpell);
             mCastingScriptedSpell = false;
@@ -1340,8 +1473,29 @@ namespace MWMechanics
 
             if (mWeapon != newWeapon)
             {
+                stats.getEldenGripTransition().reset();
                 mWeapon = newWeapon;
                 weaponChanged = true;
+                const bool bowAttack = mWeaponTypeId == ESM::WeaponType::MarksmanBow
+                    && (mUpperBodyState == UpperBodyState::AttackWindUp
+                        || mUpperBodyState == UpperBodyState::AttackRelease
+                        || mUpperBodyState == UpperBodyState::AttackEnd);
+                if (mEldenCombatActive
+                    && (EldenCombat::Controller::isAttack(stats.getEldenCombat().action()) || bowAttack))
+                {
+                    // Never continue an old moveset after its weapon was replaced or broke.
+                    stats.getEldenCombat().reset(true);
+                    stats.getEldenCombat().setVitals(stats.getFatigue().getCurrent(), stats.getFatigue().getModified());
+                    mEldenUpdate = {};
+                    mAnimation->disable(mCurrentWeapon);
+                    mUpperBodyState = UpperBodyState::WeaponEquipped;
+                    if (bowAttack)
+                    {
+                        mReadyToHit = false;
+                        setAttackingOrSpell(false);
+                        mAnimation->detachArrow();
+                    }
+                }
             }
 
             if (stats.getDrawState() == DrawState::Weapon && !mWeapon.isEmpty()
@@ -1534,6 +1688,21 @@ namespace MWMechanics
         float complete = 0.f;
         bool animPlaying = false;
         ESM::WeaponType::Class weapclass = getWeaponType(mWeaponTypeId)->mWeaponClass;
+        if (mEldenCombatActive && useEldenMelee(mPtr))
+        {
+            // Reuse weapon drawing and sheathing above; the new controller owns attacks.
+            if (mUpperBodyState == UpperBodyState::Equipping)
+            {
+                if (!mAnimation->getInfo(mCurrentWeapon, &complete) || complete >= 1.f)
+                {
+                    mAnimation->disable(mCurrentWeapon);
+                    mUpperBodyState = UpperBodyState::WeaponEquipped;
+                }
+            }
+            mAnimation->setPitchFactor(0.f);
+            mAnimation->setAccurateAiming(false);
+            return forcestateupdate;
+        }
         if (getAttackingOrSpell())
         {
             mResetIdleOnAttackEnd = true;
@@ -1552,6 +1721,8 @@ namespace MWMechanics
 
                 if (mWeaponTypeId == ESM::WeaponType::Spell)
                 {
+                    mEldenSpellAnimation.reset();
+                    mEldenCastingItemId.reset();
                     // Unset casting flag, otherwise pressing the mouse button down would
                     // continue casting every frame if there is no animation
                     setAttackingOrSpell(false);
@@ -1582,13 +1753,15 @@ namespace MWMechanics
                             const MWWorld::ConstPtr& enchantItem = *inv.getSelectedEnchantItem();
                             spellid = enchantItem.getClass().getEnchantment(enchantItem);
                             isMagicItem = true;
+                            if (mEldenCombatActive)
+                                mEldenCastingItemId = enchantItem.getCellRef().getRefNum();
                         }
                     }
 
-                    if (isMagicItem && !Settings::game().mUseMagicItemAnimations)
+                    if (isMagicItem && !Settings::game().mUseMagicItemAnimations && !mEldenCombatActive)
                     {
                         world->breakInvisibility(mPtr);
-                        // Enchanted items by default do not use casting animations
+                        // Outside Elden combat, preserve the native instant-item setting.
                         world->castSpell(mPtr);
                         // Spellcasting animation needs to "play" for at least one frame to reset the aiming factor
                         animPlaying = true;
@@ -1662,6 +1835,9 @@ namespace MWMechanics
 
                                 startKey = mAttackType + " start";
                                 stopKey = mAttackType + " stop";
+                                if (mEldenCombatActive)
+                                    mEldenSpellAnimation = EldenCombat::spellAnimation(
+                                        mAttackType, eldenSpellGesture(*effects, store));
 
                                 if (!cls.isBipedal(mPtr))
                                 {
@@ -1682,6 +1858,7 @@ namespace MWMechanics
                                         mCastingScriptedSpell); // No "release" text key to use, so cast immediately
                                 mCastingScriptedSpell = false;
                                 mCanCast = false;
+                                mEldenCastingItemId.reset();
                             }
 
                             playBlendedAnimation(mCurrentWeapon, priorityWeapon, MWRender::BlendMask_All, false, 1,
@@ -1735,6 +1912,8 @@ namespace MWMechanics
                     }
 
                     mUpperBodyState = UpperBodyState::AttackWindUp;
+                    if (mEldenCombatActive && mWeaponTypeId == ESM::WeaponType::MarksmanBow)
+                        mEldenPoseTime = 0.f;
 
                     // Reset the attack results when the attack starts.
                     // Strictly speaking this should probably be done when the attack ends,
@@ -1930,6 +2109,780 @@ namespace MWMechanics
         return forcestateupdate;
     }
 
+    void CharacterController::updateEldenCombat(float duration)
+    {
+        auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+        auto& combat = stats.getEldenCombat();
+        auto& input = stats.getEldenCombatInput();
+        auto& gripTransition = stats.getEldenGripTransition();
+        const auto world = MWBase::Environment::get().getWorld();
+        const auto inputManager = MWBase::Environment::get().getInputManager();
+        if (mPtr != getPlayer() && input.mAIControlled
+            && (stats.getAiSequence().getTypeId() != AiPackageTypeId::Combat
+                || !MWBase::Environment::get().getMechanicsManager()->isAIActive()
+                || MWBase::Environment::get().getLuaManager()->getActorControls(mPtr)->mDisableAI))
+        {
+            input = {};
+            mEldenAiAttackHeld = false;
+            if (useEldenMelee(mPtr))
+                setAttackingOrSpell(false);
+            combat.clearRequests();
+        }
+        const bool enabled = useEldenCombat(mPtr) && !isScriptedAnimPlaying() && !stats.isParalyzed()
+            && !world->isSwimming(mPtr) && world->isActorCollisionEnabled(mPtr)
+            && (mPtr != getPlayer() || (!inputManager->controlsDisabled()
+                && inputManager->getControlSwitch("playercontrols")));
+        stats.setEldenCombatActive(enabled);
+        const bool wasEldenMelee = mEldenMeleeActive;
+        const bool fightingEnabled = mPtr != getPlayer() || inputManager->getControlSwitch("playerfighting");
+        mEldenMeleeActive = enabled && fightingEnabled && useEldenMelee(mPtr)
+            && mUpperBodyState >= UpperBodyState::WeaponEquipped && mWeaponTypeId != ESM::WeaponType::Spell;
+        if (!mEldenMeleeActive || combat.action() != EldenCombat::Action::Idle)
+            gripTransition.reset();
+        if (wasEldenMelee && (!useEldenMelee(mPtr) || !fightingEnabled)
+            && (EldenCombat::Controller::isAttack(combat.action()) || mUpperBodyState == UpperBodyState::AttackWindUp
+                || mUpperBodyState == UpperBodyState::AttackRelease || mUpperBodyState == UpperBodyState::AttackEnd))
+        {
+            combat.reset(true);
+            combat.setVitals(stats.getFatigue().getCurrent(), stats.getFatigue().getModified());
+            mAnimation->disable(mCurrentWeapon);
+            mCurrentWeapon = getWeaponAnimation(mWeaponTypeId);
+            mUpperBodyState = UpperBodyState::WeaponEquipped;
+            mReadyToHit = false;
+        }
+        if (!fightingEnabled)
+            combat.clearRequests();
+        if (!enabled)
+        {
+            if (mEldenCombatActive)
+            {
+                combat.reset(true);
+                // Swimming and temporary control suspension (including saving)
+                // cancel actions, but do not change the selected armament grip.
+                input.resetKeepingGrip();
+                // Restore attachments hidden by the selected left/right grip
+                // before handing control back to native animations.
+                mAnimation->showWeapons(mAnimation->getWeaponsShown());
+                mAnimation->showCarriedLeft(updateCarriedLeftVisible(mWeaponTypeId));
+                clearStateAnimation(mEldenDodgeAnimation);
+                if (mEldenGuardAnimation)
+                    mAnimation->disable("shield");
+                mEldenGuardAnimation = false;
+                mEldenAnimationSequence = 0;
+                mEldenCriticalPending = false;
+                if (eldenReactionAction(mEldenAnimationAction))
+                {
+                    resetCurrentHitState();
+                    stats.setKnockedDown(false);
+                    stats.setHitRecovery(false);
+                    stats.setBlock(false);
+                }
+                mEldenAnimationAction = EldenCombat::Action::Idle;
+                if (mUpperBodyState >= UpperBodyState::AttackWindUp && mWeaponTypeId != ESM::WeaponType::Spell)
+                {
+                    mAnimation->disable(mCurrentWeapon);
+                    mCurrentWeapon = getWeaponAnimation(mWeaponTypeId);
+                    mUpperBodyState = UpperBodyState::WeaponEquipped;
+                }
+            }
+            mEldenCombatActive = false;
+            mEldenUpdate = {};
+            combat.advanceHitProtection(duration);
+            updateEldenBossArt(mPtr, duration);
+            return;
+        }
+        mEldenCombatActive = true;
+        MWWorld::Ptr offhand;
+        if (mPtr.getClass().hasInventoryStore(mPtr))
+        {
+            auto& inventory = mPtr.getClass().getInventoryStore(mPtr);
+            const auto left = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+            if (left != inventory.end())
+                offhand = *left;
+        }
+        if (offhand != mEldenOffhand)
+        {
+            gripTransition.reset();
+            if (EldenCombat::Controller::isAttack(combat.action()) || combat.guarding())
+            {
+                combat.reset(true);
+                combat.setVitals(stats.getFatigue().getCurrent(), stats.getFatigue().getModified());
+                mEldenUpdate = {};
+                mAnimation->disable(mCurrentWeapon);
+                mUpperBodyState = UpperBodyState::WeaponEquipped;
+                mReadyToHit = false;
+            }
+            mEldenOffhand = offhand;
+        }
+        if (input.mTwoHandedLeft && (offhand.isEmpty()
+            || (offhand.getType() != ESM::Light::sRecordId && offhand.getType() != ESM::Armor::sRecordId
+                && (offhand.getType() != ESM::Weapon::sRecordId
+                    || getWeaponType(offhand.get<ESM::Weapon>()->mBase->mData.mType)->mWeaponClass
+                        != ESM::WeaponType::Melee))))
+        {
+            input.mTwoHanded = input.mTwoHandedLeft = false;
+            combat.reset(true);
+            mAnimation->showWeapons(mAnimation->getWeaponsShown());
+            mAnimation->showCarriedLeft(updateCarriedLeftVisible(mWeaponTypeId));
+        }
+        auto config = eldenCombatConfig(mPtr);
+        if (mEldenMeleeActive && mPtr.getType() == ESM::Creature::sRecordId
+            && !mAnimation->hasEldenAnimation())
+        {
+            // Select the native creature swing before the simulation advances.
+            // Its impact and recovery must not inherit an unrelated fist moveset.
+            // Bipedal is a gameplay flag, not proof that the available imported
+            // humanoid poses match this creature's actual skeleton.
+            if (mEldenNativeAttackSequence != combat.sequence())
+            {
+                mEldenNativeAttackSequence = combat.sequence();
+                mEldenNativeAttack.reset();
+                const std::string group = chooseRandomAttackAnimation();
+                const float from = mAnimation->getTextKeyTime(group + ": start");
+                const float to = mAnimation->getTextKeyTime(group + ": stop");
+                const float hit = mAnimation->getTextKeyTime(group + ": hit");
+                if (mAnimation->hasAnimation(group))
+                    mEldenNativeAttack = EldenCombat::nativeAttackTiming(group, from, to, hit);
+            }
+            config.mNativeAttack = mEldenNativeAttack;
+        }
+        else
+        {
+            mEldenNativeAttack.reset();
+            mEldenNativeAttackSequence.reset();
+        }
+        combat.configure(config);
+        combat.setVitals(stats.getFatigue().getCurrent(), stats.getFatigue().getModified());
+        auto& movement = mPtr.getClass().getMovementSettings(mPtr);
+        input.mMoveX = movement.mPosition[0];
+        input.mMoveY = movement.mPosition[1];
+        input.mGrounded = world->isOnGround(mPtr);
+        input.mFlying = world->isFlying(mPtr);
+        input.mCrouching = !input.mFlying && stats.getStance(CreatureStats::Stance_Sneak);
+        input.mInCombat = mPtr == getPlayer() ? isPlayerInCombat() : stats.getAiSequence().isInCombat();
+
+        if (mPtr != getPlayer() && !input.mAIControlled)
+        {
+            // Retain OpenMW's target choice, pathfinding and attack decisions. Feed their
+            // button transitions to the same controller that handles player actions.
+            const bool held = getAttackingOrSpell() && mEldenMeleeActive;
+            input.mLight = { held, held && !mEldenAiAttackHeld, !held && mEldenAiAttackHeld };
+            input.mHeavy = {};
+            input.mGuard.mHeld = config.mHasShield && input.mInCombat && !held;
+            mEldenAiAttackHeld = held;
+        }
+        input.mCriticalAvailable = false;
+        if (input.mCritical.mPressed)
+            mEldenCriticalPending = true;
+        else if (input.mLight.mPressed || input.mHeavy.mPressed || input.mDodge.mReleased || input.mJump.mPressed
+            || combat.action() == EldenCombat::Action::Critical)
+            mEldenCriticalPending = false;
+        if (mEldenMeleeActive && mEldenCriticalPending)
+        {
+            const auto target = getHitContact(mPtr, getMeleeWeaponReach(mPtr, eldenAttackWeapon(mPtr))).first;
+            input.mCriticalAvailable = !target.isEmpty() && target.getClass().isActor()
+                && target.getClass().getCreatureStats(target).getEldenCombat().criticalReady();
+        }
+        EldenCombat::Input controls = input;
+        if (mAnimation->hasEldenEmbeddedSpear())
+            controls.mTwoHanded = true;
+        // Elden grip is selected explicitly, independently of the native
+        // weapon record's two-hand animation group (including spears).
+        controls.mHandsBusy = gripTransition.busy();
+        if (!mEldenMeleeActive)
+        {
+            controls.mLight = {};
+            controls.mHeavy = {};
+            controls.mGuard = {};
+            controls.mCritical = {};
+            controls.mSpearThrust = {};
+        }
+        // Jump initiation remains in OpenMW physics; the simulation gates and charges it.
+        controls.mJump.mPressed = !input.mFlying
+            && mEldenJumpMovement.pressed(controls.mJump.mPressed, input.mGrounded, movement.mPosition[2] > 0.f);
+        mEldenUpdate = combat.update(controls, duration);
+        if (combat.action() != EldenCombat::Action::Idle)
+            gripTransition.reset();
+        else if (gripTransition.advance(mEldenUpdate.mAdvancedSeconds))
+        {
+            input.mTwoHanded = gripTransition.target() != EldenCombat::Grip::OneHand;
+            input.mTwoHandedLeft = gripTransition.target() == EldenCombat::Grip::TwoHandLeft;
+            // A left-hand grip selects that item's class and speed at the
+            // authored application frame; it never moves inventory instances.
+            combat.configure(eldenCombatConfig(mPtr));
+            mAnimation->showWeapons(true);
+            mAnimation->showCarriedLeft(!input.mTwoHanded || input.mTwoHandedLeft);
+        }
+        if (mEldenUpdate.mAttackStarted && combat.action() == EldenCombat::Action::SpearThrust
+            && mAnimation->hasEldenEmbeddedSpear())
+        {
+            const auto& definition = combat.definition();
+            Log(Debug::Info) << "Elden Ring Guile: Hunter's Thrust launched; clip=" << definition.mAnimation
+                             << ", speed=" << definition.mAnimationSpeed << ", duration=" << definition.mDuration
+                             << ", hit=" << (definition.mHitCount == 0 ? -1.f : definition.mHits.front().mFrom);
+        }
+        updateEldenBossArt(mPtr, mEldenUpdate.mAdvancedSeconds);
+        if (combat.action() == EldenCombat::Action::Critical || (!input.mCriticalAvailable
+            && combat.action() == EldenCombat::Action::Idle))
+            mEldenCriticalPending = false;
+        input.clearEdges();
+        storeEldenStamina(mPtr);
+        // A jump request may have waited in the controller's cancel buffer after
+        // the original native jump pulse was consumed. Launch it when accepted.
+        if (!input.mFlying && input.mGrounded && mEldenUpdate.mJumpStarted)
+            movement.mPosition[2] = 1.f;
+        if (!input.mFlying && input.mGrounded && movement.mPosition[2] > 0.f
+            && combat.action() != EldenCombat::Action::Jump
+            && !mEldenUpdate.mJumpStarted)
+            movement.mPosition[2] = 0.f;
+        if (eldenReactionAction(mEldenAnimationAction) && !eldenReactionAction(combat.action()))
+        {
+            // Clear the outgoing reaction before movement is evaluated, so a
+            // buffered jump is not discarded by the previous frame's hit state.
+            resetCurrentHitState();
+            stats.setKnockedDown(false);
+            stats.setHitRecovery(false);
+            stats.setBlock(false);
+        }
+        if (mEldenUpdate.mAction == EldenCombat::Action::Roll
+            || mEldenUpdate.mAction == EldenCombat::Action::CrouchRoll
+            || mEldenUpdate.mAction == EldenCombat::Action::Backstep)
+        {
+            stats.setKnockedDown(false);
+            stats.setHitRecovery(false);
+        }
+    }
+
+    void CharacterController::updateEldenCombatAnimations()
+    {
+        if (!mEldenCombatActive)
+            return;
+        const auto& combat = mPtr.getClass().getCreatureStats(mPtr).getEldenCombat();
+        const auto action = combat.action();
+        const bool changed = mEldenAnimationSequence != combat.sequence() || mEldenAnimationAction != action;
+        if (changed)
+        {
+            // A fallback dodge and a real jump may use the same animation group.
+            // Do not disable a jump that refreshCurrentAnims just started.
+            if (mEldenDodgeAnimation == mCurrentJump && mJumpState != JumpState_None)
+                mEldenDodgeAnimation.clear();
+            else
+                clearStateAnimation(mEldenDodgeAnimation);
+            if (mEldenMeleeActive && EldenCombat::Controller::isAttack(action))
+            {
+                const auto attack = combat.attack();
+                mAttackStrength = attack.mStrength;
+                mAttackWindUp = attack.mStrength;
+                mReadyToHit = false;
+                mAttackType = "slash";
+                const auto attackWeapon = eldenAttackWeapon(mPtr);
+                if (!attackWeapon.isEmpty())
+                {
+                    const auto* weapon = attackWeapon.get<ESM::Weapon>()->mBase;
+                    mAttackType = getBestAttack(weapon);
+                }
+                if (action == EldenCombat::Action::GuardThrust)
+                    mAttackType = "thrust";
+                mAnimation->disable(mCurrentWeapon);
+                if (!combat.definition().mNativeAnimation.empty() || !mPtr.getClass().isBipedal(mPtr))
+                {
+                    if (action == EldenCombat::Action::SpearThrust && mAnimation->hasEldenEmbeddedSpear()
+                        && mAnimation->hasAnimation("attack3"))
+                        mCurrentWeapon = "attack3";
+                    else
+                        mCurrentWeapon = combat.definition().mNativeAnimation.empty()
+                            ? chooseRandomAttackAnimation() : combat.definition().mNativeAnimation;
+                    // Creature records have one damage range for each attack
+                    // group. Their selected animation must keep that damage type.
+                    if (mCurrentWeapon == "attack1" || mCurrentWeapon == "swimattack1")
+                        mAttackType = "chop";
+                    else if (mCurrentWeapon == "attack2" || mCurrentWeapon == "swimattack2")
+                        mAttackType = "slash";
+                    else if (mCurrentWeapon == "attack3" || mCurrentWeapon == "swimattack3")
+                        mAttackType = "thrust";
+                }
+                else
+                {
+                    ESM::RefId animationType = attackWeapon.isEmpty() ? ESM::WeaponType::HandToHand
+                        : attackWeapon.get<ESM::Weapon>()->mBase->mData.mType;
+                    if (attack.mTwoHanded && !attackWeapon.isEmpty()
+                        && !(getWeaponType(animationType)->mFlags & ESM::WeaponType::TwoHanded))
+                        animationType = ESM::WeaponType::LongBladeTwoHand;
+                    mCurrentWeapon = getWeaponAnimation(animationType);
+                }
+                const bool charging = combat.definition().mNativeAnimation.empty()
+                    && (action == EldenCombat::Action::Heavy1Charge || action == EldenCombat::Action::Heavy2Charge);
+                std::string start = mAttackType + " start";
+                std::string stop = mAttackType + (charging ? " max attack" : " large follow stop");
+                float from = mAnimation->getTextKeyTime(mCurrentWeapon + ": " + start);
+                float to = mAnimation->getTextKeyTime(mCurrentWeapon + ": " + stop);
+                if (from < 0.f || to <= from || isRandomAttackAnimation(mCurrentWeapon))
+                {
+                    start = "start";
+                    stop = "stop";
+                    from = mAnimation->getTextKeyTime(mCurrentWeapon + ": start");
+                    to = mAnimation->getTextKeyTime(mCurrentWeapon + ": stop");
+                }
+                const float seconds = std::max(1.f / 60.f, combat.definition().mDuration / EldenCombat::AnimationFps);
+                const float speed = !combat.definition().mNativeAnimation.empty()
+                    ? 1.f : (to > from ? (to - from) / seconds : 1.f);
+                mAnimation->disable(mCurrentWeapon);
+                MWRender::Animation::AnimPriority priority(Priority_Weapon);
+                priority[MWRender::BoneGroup_LowerBody] = Priority_WeaponLowerBody;
+                playBlendedAnimation(mCurrentWeapon, priority, MWRender::BlendMask_All, false,
+                    speed, start, stop, 0.f, 0);
+                mUpperBodyState = charging ? UpperBodyState::AttackWindUp : UpperBodyState::AttackRelease;
+                MWBase::Environment::get().getWorld()->breakInvisibility(mPtr);
+                if (!charging)
+                    playSwishSound();
+                if (action == EldenCombat::Action::GuardCounter)
+                    playEldenGuardCounterSound(mPtr);
+            }
+            else if (EldenCombat::Controller::isAttack(mEldenAnimationAction) && mEldenMeleeActive)
+            {
+                mAnimation->disable(mCurrentWeapon);
+                mCurrentWeapon = getWeaponAnimation(mWeaponTypeId);
+                mUpperBodyState = UpperBodyState::WeaponEquipped;
+                resetCurrentIdleState();
+            }
+            if (action == EldenCombat::Action::Roll || action == EldenCombat::Action::CrouchRoll
+                || action == EldenCombat::Action::Backstep)
+            {
+                playEldenDodgeSound(mPtr, action);
+                // Animation mods can supply roll/backstep groups. Stock Morrowind has
+                // no roll clip: its jump pose is a visual fallback, without vertical motion.
+                std::string group = action == EldenCombat::Action::Backstep ? "eldenbackstep" : "eldenroll";
+                if (!mAnimation->hasAnimation(group))
+                    group = "jump";
+                if (mAnimation->hasAnimation(group))
+                {
+                    mEldenDodgeAnimation = group;
+                    const float from = mAnimation->getTextKeyTime(group + ": start");
+                    const float to = mAnimation->getTextKeyTime(group + ": stop");
+                    const float seconds = std::max(1.f / 60.f, combat.definition().mDuration / EldenCombat::AnimationFps);
+                    playBlendedAnimation(group, Priority_Hit, MWRender::BlendMask_All, true,
+                        to > from ? (to - from) / seconds : 1.f, "start", "stop", 0.f, 0);
+                }
+            }
+            mEldenAnimationSequence = combat.sequence();
+            mEldenAnimationAction = action;
+        }
+        const bool twoHanded = mPtr.getClass().getCreatureStats(mPtr).getEldenCombatInput().mTwoHanded;
+        const bool guard = mEldenMeleeActive && combat.guarding() && combat.config().mHasShield
+            && (!twoHanded || mPtr.getClass().getCreatureStats(mPtr).getEldenCombatInput().mTwoHandedLeft);
+        if (guard != mEldenGuardAnimation || (guard && !mAnimation->isPlaying("shield")))
+        {
+            mAnimation->disable("shield");
+            if (guard)
+                playBlendedAnimation("shield", Priority_Block, MWRender::BlendMask_LeftArm, false,
+                    1.f, "block start", "block stop", 0.f, std::numeric_limits<uint32_t>::max(), true);
+            mEldenGuardAnimation = guard;
+        }
+        if (mEldenMeleeActive && (combat.config().mHasShield || combat.config().mHasLeftWeapon))
+            mAnimation->showCarriedLeft(!twoHanded
+                || mPtr.getClass().getCreatureStats(mPtr).getEldenCombatInput().mTwoHandedLeft);
+    }
+
+    bool CharacterController::useEldenNativeFacing() const
+    {
+        if (!mEldenCombatActive || !mAnimation->hasEldenAnimation() || mPtr != getPlayer()
+            || MWBase::Environment::get().getWorld()->isFirstPerson() || isScriptedAnimPlaying()
+            || mUpperBodyState != UpperBodyState::None || mHitState != CharState_None)
+            return false;
+        const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+        const auto& input = stats.getEldenCombatInput();
+        return !stats.isDead() && stats.getDrawState() == DrawState::Nothing
+            && !input.mLockedOn && !input.mCrouching
+            && stats.getEldenCombat().action() == EldenCombat::Action::Idle;
+    }
+
+    void CharacterController::updateEldenPose(float duration, const osg::Vec3f& movement)
+    {
+        // This affects native rendering only. Release it on every fallback,
+        // action, first-person, scripted and death transition below.
+        mAnimation->setEldenNativeYaw(std::nullopt);
+        const auto& cls = mPtr.getClass();
+        if (!mAnimation->hasEldenAnimation() || !useEldenCombat(mPtr) || isScriptedAnimPlaying())
+        {
+            mEldenLocomotion.reset();
+            mEldenGroundContact.reset();
+            mEldenIdleFacing.reset();
+            mAnimation->clearEldenAnimation();
+            return;
+        }
+        const auto& stats = cls.getCreatureStats(mPtr);
+        if (stats.isDead())
+        {
+            mEldenLocomotion.reset();
+            mEldenGroundContact.reset();
+            mEldenIdleFacing.reset();
+            // Native death tracks own both the pose and corpse completion.
+            // Clear any combat overlay without retiming the selected death.
+            mEldenPoseTime = 0.f;
+            mAnimation->clearEldenAnimation();
+            return;
+        }
+        const auto& combat = stats.getEldenCombat();
+        const auto& input = stats.getEldenCombatInput();
+        const auto action = combat.action();
+        // This only stabilizes pose selection on terrain seams. Combat and
+        // physics continue to use actual contact; flight cannot retain ground grace.
+        const bool visuallyGrounded = mEldenGroundContact.update(input.mGrounded, duration);
+        if (action == EldenCombat::Action::Jump || input.mFlying)
+            mEldenGroundContact.reset();
+        const bool bow = mWeaponTypeId == ESM::WeaponType::MarksmanBow && stats.getDrawState() == DrawState::Weapon;
+        const EldenCombat::BowAnimationLengths bowLengths{
+            bow ? mAnimation->getEldenAnimationLength(EldenCombat::BowDrawAnimation) : 0.f,
+            bow ? mAnimation->getEldenAnimationLength(EldenCombat::BowHoldAnimation) : 0.f,
+            bow ? mAnimation->getEldenAnimationLength(EldenCombat::BowReleaseAnimation) : 0.f };
+        const bool shooting = mAttackType == "shoot"
+            && (mUpperBodyState == UpperBodyState::AttackWindUp || mUpperBodyState == UpperBodyState::AttackRelease
+                || mUpperBodyState == UpperBodyState::AttackEnd);
+        if (mEldenCombatActive && bow && shooting && mHitState == CharState_None
+            && (action == EldenCombat::Action::Idle || action == EldenCombat::Action::Jump))
+        {
+            float speed = 0.f;
+            // The native windup remains in the animation map while fully drawn.
+            if (mAnimation->getInfo(mCurrentWeapon, nullptr, &speed))
+            {
+                const std::string prefix = mCurrentWeapon + ": shoot ";
+                const EldenCombat::NativeBowTiming timing{
+                    mAnimation->getTextKeyTime(prefix + "start"),
+                    mAnimation->getTextKeyTime(prefix + "min attack"),
+                    mAnimation->getTextKeyTime(prefix + "max attack"),
+                    mAnimation->getTextKeyTime(prefix + "release"),
+                    mAnimation->getTextKeyTime(prefix + "follow start"),
+                    mAnimation->getTextKeyTime(prefix + "follow stop") };
+                const float currentTime = mAnimation->getCurrentTime(mCurrentWeapon);
+                const auto section = mUpperBodyState == UpperBodyState::AttackWindUp
+                        || (mUpperBodyState == UpperBodyState::AttackRelease && currentTime < timing.mMinAttack)
+                    ? EldenCombat::NativeBowSection::Windup : EldenCombat::NativeBowSection::ReleaseAndFollow;
+                mEldenPoseTime += duration * speed;
+                const auto pose = EldenCombat::bowAnimationPose(
+                    currentTime + duration * speed, section, timing, bowLengths,
+                    std::max(0.f, mEldenPoseTime - (timing.mMinAttack - timing.mStart)) * EldenCombat::AnimationFps);
+                if (pose)
+                {
+                    mEldenLocomotion.reset();
+                    mEldenIdleFacing.reset();
+                    const bool upperBodyOnly = input.mFlying || input.mCrouching || !input.mGrounded
+                        || std::hypot(movement.x(), movement.y()) > 0.001f
+                        || (mPtr == getPlayer() && MWBase::Environment::get().getWorld()->isFirstPerson());
+                    // Keep native bow/string controllers and shoot text keys;
+                    // only replace the actor's pose and attachment alignment.
+                    mAnimation->playEldenAnimation(pose->mClip, pose->mFrame, pose->mLoop, duration,
+                        0.f, {}, {}, {}, upperBodyOnly, true, pose->mDrawWeight);
+                    return;
+                }
+            }
+            // A partially installed bank or custom native shoot track must
+            // retain native shooting even while the combat action is Jump.
+            mAnimation->clearEldenAnimation();
+            mEldenPoseTime = 0.f;
+            mEldenLocomotion.reset();
+            mEldenGroundContact.reset();
+            mEldenIdleFacing.reset();
+            return;
+        }
+        const bool throwing = getWeaponType(mWeaponTypeId)->mWeaponClass == ESM::WeaponType::Thrown
+            && shooting;
+        if (mEldenCombatActive && throwing && mHitState == CharState_None
+            && (action == EldenCombat::Action::Idle || action == EldenCombat::Action::Jump))
+        {
+            const auto& animation = EldenCombat::DartThrowAnimation;
+            float speed = 0.f;
+            // A held throw remains in the animation map after its windup
+            // stops playing at max attack; keep showing the ready pose.
+            if (mAnimation->getInfo(mCurrentWeapon, nullptr, &speed))
+            {
+                const std::string prefix = mCurrentWeapon + ": shoot ";
+                const float minAttack = mAnimation->getTextKeyTime(prefix + "min attack");
+                const float maxAttack = mAnimation->getTextKeyTime(prefix + "max attack");
+                const float currentTime = mAnimation->getCurrentTime(mCurrentWeapon);
+                float time = currentTime + duration * speed;
+                // Holding the native attack stops at max attack. Predict the
+                // same clamp so a fully charged throw stays in its ready pose.
+                if (mUpperBodyState == UpperBodyState::AttackWindUp
+                    || (mUpperBodyState == UpperBodyState::AttackRelease && currentTime < minAttack))
+                    time = std::min(time, maxAttack);
+                const auto frame = EldenCombat::throwingAnimationFrame(time,
+                    mAnimation->getTextKeyTime(prefix + "start"),
+                    minAttack, maxAttack,
+                    mAnimation->getTextKeyTime(prefix + "release"),
+                    mAnimation->getTextKeyTime(prefix + "follow start"),
+                    mAnimation->getTextKeyTime(prefix + "follow stop"),
+                    mUpperBodyState == UpperBodyState::AttackEnd
+                        && time >= mAnimation->getTextKeyTime(prefix + "release"),
+                    mAnimation->getEldenAnimationLength(animation.mClip));
+                if (frame)
+                {
+                    mEldenPoseTime = 0.f;
+                    mEldenLocomotion.reset();
+                    mEldenIdleFacing.reset();
+                    // AI footwork can stop/start during a single throw. Keep
+                    // its native legs throughout instead of swapping between
+                    // the source windup's rotated hips and native locomotion.
+                    const bool upperBodyOnly = mPtr != getPlayer()
+                        || input.mFlying || input.mCrouching || !input.mGrounded
+                        || std::hypot(movement.x(), movement.y()) > 0.001f
+                        || (mPtr == getPlayer() && MWBase::Environment::get().getWorld()->isFirstPerson());
+                    // Native text keys still release exactly one projectile,
+                    // consume ammunition, and determine damage and aiming.
+                    mAnimation->playEldenAnimation(animation.mClip, *frame, false, duration,
+                        0.f, {}, {}, {}, upperBodyOnly);
+                    return;
+                }
+            }
+        }
+        if (mEldenCombatActive && mUpperBodyState == UpperBodyState::Casting && mCurrentWeapon == "spellcast"
+            && (action == EldenCombat::Action::Idle || action == EldenCombat::Action::Jump)
+            && mHitState == CharState_None)
+        {
+            const auto& spell = mEldenSpellAnimation;
+            float speed = 0.f;
+            if (spell && mAnimation->isPlaying(mCurrentWeapon)
+                && mAnimation->getInfo(mCurrentWeapon, nullptr, &speed))
+            {
+                const std::string prefix = mCurrentWeapon + ": " + mAttackType;
+                // runAnimation advances the native clock immediately after this
+                // pose update. Predict that same time so the release gesture is
+                // visible in the frame where its text key actually casts.
+                const float time = mAnimation->getCurrentTime(mCurrentWeapon) + duration * speed;
+                const auto pose = EldenCombat::spellAnimationPose(*spell, time,
+                    mAnimation->getTextKeyTime(prefix + " start"),
+                    mAnimation->getTextKeyTime(prefix + " release"),
+                    mAnimation->getTextKeyTime(prefix + " stop"),
+                    mAnimation->getEldenAnimationLength(spell->mWindup),
+                    mAnimation->getEldenAnimationLength(spell->mCast));
+                if (pose)
+                {
+                    mEldenPoseTime = 0.f;
+                    mEldenLocomotion.reset();
+                    mEldenIdleFacing.reset();
+                    // Match throwing: AI aiming/navigation owns the lower
+                    // body even while briefly stationary during a cast.
+                    const bool upperBodyOnly = mPtr != getPlayer()
+                        || input.mFlying || !input.mGrounded || input.mCrouching
+                        || std::hypot(movement.x(), movement.y()) > 0.001f
+                        || (mPtr == getPlayer() && MWBase::Environment::get().getWorld()->isFirstPerson());
+                    mAnimation->playEldenAnimation(pose->mClip, pose->mFrame, false, duration,
+                        0.f, {}, {}, {}, upperBodyOnly);
+                    return;
+                }
+            }
+        }
+        const bool bowCarry = bow && mUpperBodyState == UpperBodyState::WeaponEquipped
+            && bowLengths.mDraw > 0.f && bowLengths.mHold > 0.f && bowLengths.mRelease > 0.f
+            && mAnimation->getEldenAnimationLength(EldenCombat::BowIdleAnimation) > 0.f;
+        // Other ranged, equip, swimming and scripted poses still use native
+        // tracks. Melee text keys remain native underneath the imported poses.
+        if (!mEldenCombatActive || mUpperBodyState == UpperBodyState::Equipping
+            || mUpperBodyState == UpperBodyState::Unequipping
+            || (mHitState != CharState_None && !eldenReactionAction(action)) || (action == EldenCombat::Action::Idle
+                && stats.getDrawState() != DrawState::Nothing && !mEldenMeleeActive && !bowCarry))
+        {
+            mAnimation->clearEldenAnimation();
+            mEldenPoseTime = 0.f;
+            mEldenLocomotion.reset();
+            mEldenGroundContact.reset();
+            mEldenIdleFacing.reset();
+            return;
+        }
+        mEldenPoseTime += duration;
+        const bool embeddedSpear = mAnimation->hasEldenEmbeddedSpear();
+        const bool equipped = embeddedSpear || stats.getDrawState() == DrawState::Weapon;
+        const bool twoHanded = equipped && (embeddedSpear || input.mTwoHanded);
+        const auto weapon = equipped ? combat.config().mWeaponClass : EldenCombat::WeaponClass::Fist;
+        const std::string stance = bow ? std::string(EldenCombat::BowIdleAnimation)
+            : EldenCombat::stanceAnimation(weapon, twoHanded, 0);
+        const std::string grip = equipped && !bow ? stance : std::string{};
+        const auto& gripTransition = stats.getEldenGripTransition();
+        EldenCombat::GripPose gripPose;
+        if (equipped && gripTransition.active() && action == EldenCombat::Action::Idle)
+        {
+            const auto pose = gripTransition.pose();
+            if (mAnimation->getEldenAnimationLength(pose.mAnimation) > 0.f)
+                gripPose = pose;
+        }
+        const auto guard = mEldenMeleeActive
+            ? EldenCombat::guardAnimation(weapon, twoHanded, action, combat.guarding())
+            : EldenCombat::GuardAnimation{};
+        if (action != EldenCombat::Action::Idle)
+        {
+            mEldenLocomotion.reset();
+            mEldenIdleFacing.reset();
+            const auto& definition = combat.definition();
+            std::string clip = definition.mAnimation;
+            // Stance breaks share the extracted guard-break reaction; critical
+            // attacks have no source clip in the supplied recreation.
+            if (action == EldenCombat::Action::StanceBreak)
+                clip = EldenCombat::Controller::actionDefinition(EldenCombat::Action::GuardBreak, combat.config()).mAnimation;
+            const float yaw = action == EldenCombat::Action::Roll || action == EldenCombat::Action::CrouchRoll
+                ? std::atan2(-mEldenUpdate.mMoveX, mEldenUpdate.mMoveY) : 0.f;
+            const bool played = mAnimation->playEldenAnimation(clip, combat.frame() * definition.mAnimationSpeed, false,
+                duration, yaw, guard.mLeftArm, guard.mRightArm, grip, false, bow);
+            if (played && !equipped && mPtr == getPlayer()
+                && !MWBase::Environment::get().getWorld()->isFirstPerson() && !input.mLockedOn)
+            {
+                // Native idle must inherit the action's facing, not an old
+                // native leg angle. Backsteps face forward while travelling
+                // backward, so capture pose yaw rather than root displacement.
+                mEldenIdleFacing.update(mPtr.getRefData().getPosition().rot[2], yaw, true);
+            }
+            return;
+        }
+        const float travelSpeed = std::hypot(movement.x(), movement.y());
+        const bool moving = travelSpeed > 0.001f;
+        const bool running = !input.mFlying && stats.getStance(CreatureStats::Stance_Run);
+        if (!equipped && !input.mCrouching && (input.mFlying || visuallyGrounded)
+            && (!moving || (!running && !combat.sprinting())))
+        {
+            // Sheathed idle and walking stay native. Drawn armaments use their
+            // imported stance and gait below, including guard and grip changes.
+            mEldenLocomotion.reset();
+            if (useEldenNativeFacing())
+            {
+                // Native directional walk tracks already determine leg facing.
+                // Hold that world heading when stopping, just as imported poses
+                // do, and rotate the native body as one unit while the camera orbits.
+                const float actorYaw = mPtr.getRefData().getPosition().rot[2];
+                const float poseYaw = mAnimation->getLegsYawRadians();
+                const float yaw = Settings::game().mSmoothMovement
+                    ? mEldenIdleFacing.updateSmoothed(actorYaw, poseYaw, moving, duration,
+                        Settings::game().mSmoothMovementPlayerTurningDelay)
+                    : mEldenIdleFacing.update(actorYaw, poseYaw, moving);
+                mAnimation->setEldenNativeYaw(yaw);
+            }
+            else
+                mEldenIdleFacing.reset();
+            if (guard || !gripPose.mAnimation.empty())
+                mAnimation->playEldenAnimation(stance, mEldenPoseTime * EldenCombat::AnimationFps, true,
+                    duration, 0.f, guard.mLeftArm, guard.mRightArm, grip, true, bow,
+                    0.f, gripPose.mAnimation, gripPose.mFrame);
+            else
+                mAnimation->clearEldenAnimation();
+            return;
+        }
+        // Ground-contact grace also keeps native standing/walking above from
+        // flickering into the imported falling pose on brief terrain gaps.
+        if (!input.mFlying && !visuallyGrounded && !combat.sprinting())
+        {
+            mEldenLocomotion.reset();
+            mEldenIdleFacing.reset();
+            mAnimation->playEldenAnimation(bow ? EldenCombat::BowIdleAnimation : "a000_202040",
+                mEldenPoseTime * EldenCombat::AnimationFps, true, duration, 0.f, {}, {}, grip, bow, bow,
+                0.f, gripPose.mAnimation, gripPose.mFrame);
+            return;
+        }
+
+        std::string clip = input.mCrouching ? (bow ? "a014_300000" : "a000_300000") : stance;
+        float frame = mEldenPoseTime * EldenCombat::AnimationFps;
+        float yaw = 0.f;
+        if (moving)
+        {
+            // Native leg yaw is overwritten by the imported full-body pose.
+            // Apply this preference to the imported gait itself, using actual
+            // smoothed travel while leaving the actor/camera aiming frame alone.
+            const bool turnToMovement = Settings::game().mTurnToMovementDirection && !input.mLockedOn && !guard
+                && !(mPtr == getPlayer() && MWBase::Environment::get().getWorld()->isFirstPerson());
+            const auto locomotion = mEldenLocomotion.update(
+                movement.x(), movement.y(), input.mCrouching, running, combat.sprinting(), turnToMovement);
+            yaw = locomotion.mYaw;
+            // Shared two-handed poses are reflected for a selected left weapon.
+            // Reflect the source strafe as well so its feet still follow travel.
+            const unsigned sourceId = twoHanded && input.mTwoHandedLeft && weapon != EldenCombat::WeaponClass::Shield
+                ? EldenCombat::mirroredLocomotionId(locomotion.mId) : locomotion.mId;
+            clip = bow ? EldenCombat::bowStanceAnimation(sourceId)
+                : EldenCombat::stanceAnimation(weapon, twoHanded, sourceId);
+            if (!bow && (input.mCrouching || mAnimation->getEldenAnimationLength(clip) <= 0.f))
+                clip = EldenCombat::stanceAnimation(EldenCombat::WeaponClass::Fist, false, sourceId);
+            const float length = mAnimation->getEldenAnimationLength(clip);
+            if (length > 0.f)
+            {
+                // Retain stride phase across changes in gait and direction.
+                mEldenStridePhase = std::fmod(mEldenStridePhase
+                    + travelSpeed / 70.f / locomotion.mNativeSpeed * EldenCombat::AnimationFps * duration / length, 1.f);
+                frame = mEldenStridePhase * length;
+            }
+        }
+        else
+            mEldenLocomotion.reset();
+        // Keep the last travel-facing pose when stopping, then let the camera
+        // orbit it. The aiming frame and camera-relative movement stay intact.
+        // Lock-on, guard and first person continue to face the aiming direction.
+        if (mPtr == getPlayer() && !MWBase::Environment::get().getWorld()->isFirstPerson()
+            && !input.mLockedOn && !combat.guarding())
+        {
+            if (!equipped && Settings::game().mSmoothMovement)
+                yaw = mEldenIdleFacing.updateSmoothed(mPtr.getRefData().getPosition().rot[2], yaw, moving,
+                    duration, Settings::game().mSmoothMovementPlayerTurningDelay);
+            else
+                yaw = mEldenIdleFacing.update(mPtr.getRefData().getPosition().rot[2], yaw, moving);
+        }
+        else
+            mEldenIdleFacing.reset();
+        // Keep the gait's authored weapon-arm motion. The idle carry is only
+        // needed for a missing weapon gait or a special stance while crouching.
+        std::string rightArm = moving && equipped && EldenCombat::locomotionNeedsCarry(stance, clip, twoHanded)
+            ? stance : std::string{};
+        if (!guard.mRightArm.empty())
+            rightArm = guard.mRightArm;
+        const bool upperBodyOnly = bow && mPtr == getPlayer() && MWBase::Environment::get().getWorld()->isFirstPerson();
+        // Grip changes overlay only the authored arms. Keep the current gait,
+        // stride and remembered world heading throughout both swap phases.
+        mAnimation->playEldenAnimation(clip, frame, true, duration, yaw, guard.mLeftArm, rightArm, grip, upperBodyOnly, bow,
+            0.f, gripPose.mAnimation, gripPose.mFrame);
+    }
+
+    void CharacterController::hitEldenCombat()
+    {
+        if (!mEldenMeleeActive)
+            return;
+        auto& combat = mPtr.getClass().getCreatureStats(mPtr).getEldenCombat();
+        while (const auto attack = combat.activeHit())
+        {
+            MWWorld::Ptr target;
+            osg::Vec3f position;
+            const bool success = mPtr.getClass().evaluateHit(mPtr, target, position);
+            if (target.isEmpty())
+            {
+                // Each paired weapon has its own reach. A miss must not hide
+                // the other hand's overlapping contact; retry live misses on
+                // the next update as the weapon/target continues moving.
+                combat.deferHit();
+                continue;
+            }
+            std::string_view attackType = mAttackType;
+            // A slow update may finish this swing and start a different group
+            // before delivering its crossed impact. Keep the old damage range.
+            if (attack->mNativeAnimation == "attack1" || attack->mNativeAnimation == "swimattack1")
+                attackType = "chop";
+            else if (attack->mNativeAnimation == "attack2" || attack->mNativeAnimation == "swimattack2")
+                attackType = "slash";
+            else if (attack->mNativeAnimation == "attack3" || attack->mNativeAnimation == "swimattack3")
+                attackType = "thrust";
+            const auto weapon = eldenAttackWeapon(mPtr);
+            if (attack->mLeftHand && !weapon.isEmpty())
+                attackType = getBestAttack(weapon.get<ESM::Weapon>()->mBase);
+            if (attack->mAction == EldenCombat::Action::GuardThrust)
+                attackType = "thrust";
+            const int type = attackType == "chop" ? ESM::Weapon::AT_Chop
+                : attackType == "thrust" ? ESM::Weapon::AT_Thrust : ESM::Weapon::AT_Slash;
+            mPtr.getClass().hit(mPtr, attack->mStrength, attack->mStrength, type, target, position, success);
+            combat.markHit();
+            if (combat.action() == EldenCombat::Action::Deflected)
+            {
+                // Contact is resolved after this frame's pose update. Start
+                // native recoil now and release the imported attack override,
+                // including while the impact hit-stop freezes the next update.
+                refreshHitRecoilAnims();
+                updateEldenCombatAnimations();
+                mAnimation->clearEldenAnimation();
+                break;
+            }
+        }
+    }
+
     void CharacterController::updateAnimQueue()
     {
         if (mAnimQueue.empty())
@@ -2005,6 +2958,8 @@ namespace MWMechanics
         const MWWorld::Class& cls = mPtr.getClass();
         osg::Vec3f movement(0.f, 0.f, 0.f);
         bool isMoving = false;
+        bool hasMovementIntent = false;
+        bool eldenJumpLaunched = false;
         float speed = 0.f;
 
         updateMagicEffects();
@@ -2026,6 +2981,14 @@ namespace MWMechanics
         if (cls.isActor() && cls.getCreatureStats(mPtr).wasTeleported())
         {
             mSmoothedSpeed = osg::Vec2f();
+            mEldenLocomotion.reset();
+            mEldenGroundContact.reset();
+            mEldenIdleFacing.reset();
+            cls.getCreatureStats(mPtr).getEldenCombat().reset(true);
+            cls.getCreatureStats(mPtr).getEldenBossArt().cancel();
+            cls.getCreatureStats(mPtr).getEldenGripTransition().reset();
+            cls.getCreatureStats(mPtr).getEldenCombatInput().resetKeepingGrip();
+            mEldenJumpMovement.reset(cls.getMovementSettings(mPtr).mPosition[2]);
             cls.getCreatureStats(mPtr).setTeleported(false);
         }
 
@@ -2044,6 +3007,18 @@ namespace MWMechanics
             CreatureStats& stats = cls.getCreatureStats(mPtr);
             Movement& movementSettings = cls.getMovementSettings(mPtr);
 
+            // Physics runs after this controller consumes movementSettings. Keep
+            // actual input separate from attack root motion, inertia and scripts.
+            if (isPlayer)
+            {
+                const auto input = MWBase::Environment::get().getInputManager();
+                hasMovementIntent = !input->controlsDisabled() && input->getControlSwitch("playercontrols")
+                    && !stats.isParalyzed() && !isKnockedDown() && !isKnockedOut()
+                    && !isScriptedAnimPlaying() && !mSkipAnim
+                    && (std::abs(movementSettings.mPosition[0]) > 0.01f
+                        || std::abs(movementSettings.mPosition[1]) > 0.01f);
+            }
+
             // Force Jump Logic
 
             isMoving = (std::abs(movementSettings.mPosition[0]) > .5 || std::abs(movementSettings.mPosition[1]) > .5);
@@ -2056,14 +3031,62 @@ namespace MWMechanics
                 if (stats.getMovementFlag(MWMechanics::CreatureStats::Flag_ForceMoveJump) && isMoving)
                     movementSettings.mPosition[2] = onground ? 1.f : 0.f;
             }
+            updateEldenCombat(duration);
+            mEldenJumpMovement.update(
+                mEldenUpdate, mEldenCombatActive && !flying, onground, movementSettings.mPosition[2] > 0.f);
 
+            const auto inputManager = MWBase::Environment::get().getInputManager();
+            if (isPlayer && stats.getEldenCombatInput().mLockedOn && !stats.isParalyzed()
+                && !inputManager->controlsDisabled() && inputManager->getControlSwitch("playercontrols")
+                && inputManager->getControlSwitch("playerlooking"))
+            {
+                // Lua has already merged player controls and mirrored native
+                // rotation for the next frame. Calculate target-facing here so
+                // it uses the current angle, not that delayed control sample.
+                const auto* camera = world->getCamera();
+                const MWWorld::Ptr target = camera ? camera->getCombatLockOnTarget() : MWWorld::Ptr{};
+                if (!target.isEmpty())
+                {
+                    const osg::Vec3f direction = target.getRefData().getPosition().asVec3()
+                        - mPtr.getRefData().getPosition().asVec3();
+                    if (direction.x() * direction.x() + direction.y() * direction.y() > 1.f)
+                        movementSettings.mRotation[2] = EldenCombat::lockOnYawChange(
+                            mPtr.getRefData().getPosition().rot[2], std::atan2(direction.x(), direction.y()), duration);
+                }
+            }
             osg::Vec3f rot = cls.getRotationVector(mPtr);
+            if (mEldenCombatActive && duration > 0.f)
+                rot *= std::clamp(mEldenUpdate.mAdvancedSeconds / duration, 0.f, 1.f);
             osg::Vec3f vec(movementSettings.asVec3());
+            // Jump is a separate impulse; its Z input must not dilute the
+            // horizontal stick direction or sprint speed during normalization.
+            const float eldenJumpRequest = mEldenJumpMovement.pending() ? vec.z() : 0.f;
+            if (eldenJumpRequest > 0.f)
+                vec.z() = 0.f;
             movementSettings.mSpeedFactor = std::min(vec.length(), 1.f);
             vec.normalize();
 
             const bool smoothMovement = Settings::game().mSmoothMovement;
-            if (smoothMovement)
+            // Flight keeps native movement normalization and smoothing; its
+            // speed and camera-pitch ascent remain owned by OpenMW physics.
+            if (mEldenCombatActive && !flying)
+            {
+                const float angle = mPtr.getRefData().getPosition().rot[2];
+                const osg::Vec2f target = Misc::rotateVec2f(
+                    osg::Vec2f(movementSettings.mPosition[0], movementSettings.mPosition[1]), -angle);
+                const auto smoothed = EldenCombat::smoothMovement(
+                    { mSmoothedSpeed.x(), mSmoothedSpeed.y() }, { target.x(), target.y() },
+                    mEldenUpdate.mAdvancedSeconds, smoothMovement && !isFirstPersonPlayer, isPlayer,
+                    isPlayer ? Settings::game().mSmoothMovementPlayerTurningDelay : 1.f / 6.f);
+                // Keep the same world-space state on both sides of the toggle.
+                // Imported travel has no native forward/backward facing clamp.
+                mSmoothedSpeed.set(smoothed.mX, smoothed.mY);
+                osg::Vec2f local = Misc::rotateVec2f(mSmoothedSpeed, angle);
+                movementSettings.mSpeedFactor = local.normalize();
+                vec.x() = local.x();
+                vec.y() = local.y();
+            }
+            else if (smoothMovement)
             {
                 float angle = mPtr.getRefData().getPosition().rot[2];
                 osg::Vec2f targetSpeed
@@ -2111,10 +3134,17 @@ namespace MWMechanics
                 }
                 vec.normalize();
             }
+            else
+                mSmoothedSpeed = Misc::rotateVec2f(osg::Vec2f(vec.x(), vec.y()) * movementSettings.mSpeedFactor,
+                    -mPtr.getRefData().getPosition().rot[2]);
+
+            if (eldenJumpRequest > 0.f)
+                vec.z() = eldenJumpRequest;
 
             float effectiveRotation = rot.z();
             bool canMove = cls.getMaxSpeed(mPtr) > 0;
-            const bool turnToMovementDirection = Settings::game().mTurnToMovementDirection;
+            const bool turnToMovementDirection = Settings::game().mTurnToMovementDirection
+                && !(mEldenCombatActive && stats.getEldenCombatInput().mLockedOn);
             const bool isBiped = mPtr.getClass().isBipedal(mPtr);
             if (!isBiped || !turnToMovementDirection || isFirstPersonPlayer)
             {
@@ -2132,7 +3162,7 @@ namespace MWMechanics
                 float delta = targetMovementAngle - stats.getSideMovementAngle();
                 float cosDelta = cosf(delta);
 
-                if ((vec.y() < 0) == mIsMovingBackward)
+                if (!mEldenCombatActive && (vec.y() < 0) == mIsMovingBackward)
                     movementSettings.mSpeedFactor
                         *= std::min(std::max(cosDelta, 0.f) + 0.3f, 1.f); // slow down when turn
                 if (std::abs(delta) < osg::DegreesToRadians(20.0f))
@@ -2152,9 +3182,29 @@ namespace MWMechanics
             if (smoothMovement && !isPlayer && !inwater)
                 mAnimation->setUpperBodyYawRadians(mAnimation->getUpperBodyYawRadians() + mAnimation->getHeadYaw() / 2);
 
-            speed = cls.getCurrentSpeed(mPtr);
-            vec.x() *= speed;
-            vec.y() *= speed;
+            speed = cls.getCurrentSpeed(mPtr)
+                * (mEldenCombatActive ? mEldenJumpMovement.multiplier(mEldenUpdate) : 1.f);
+            float planarSpeed = speed;
+            if (mEldenCombatActive && mAnimation->hasEldenAnimation()
+                && mPtr.getType() == ESM::Creature::sRecordId
+                && !(mPtr.get<ESM::Creature>()->mBase->mFlags & ESM::Creature::Flies)
+                && isrunning && !sneak && !inwater && !flying && !isMovementAnimationControlled())
+            {
+                // Native creatures obtain their running pace from the ratio
+                // of run/walk root motion, not Creature::getRunSpeed(). Keep
+                // that pace when imported posing bypasses the native root.
+                // Both physics velocity and imported stride use this speed.
+                planarSpeed *= EldenCombat::creatureRunSpeedMultiplier(
+                    mAnimation->getVelocity("walkforward"), mAnimation->getVelocity("runforward"));
+            }
+            vec.x() *= planarSpeed;
+            vec.y() *= planarSpeed;
+
+            if (mEldenCombatActive && mEldenJumpMovement.movementLocked(mEldenUpdate))
+            {
+                vec.x() = 0.f;
+                vec.y() = 0.f;
+            }
 
             if (isKnockedOut() || isKnockedDown() || isRecovery() || isScriptedAnimPlaying())
                 vec = osg::Vec3f();
@@ -2189,7 +3239,7 @@ namespace MWMechanics
                     }
                 }
 
-                if (!godmode)
+                if (!godmode && !mEldenCombatActive)
                 {
                     // reduce fatigue
                     float fatigueLoss = 0.f;
@@ -2247,20 +3297,31 @@ namespace MWMechanics
                     mInJump = true;
                     jumpstate = JumpState_InAir;
 
-                    static const float fJumpMoveBase = gmst.find("fJumpMoveBase")->mValue.getFloat();
-                    static const float fJumpMoveMult = gmst.find("fJumpMoveMult")->mValue.getFloat();
-                    float factor = fJumpMoveBase
-                        + fJumpMoveMult * mPtr.getClass().getSkill(mPtr, ESM::Skill::Acrobatics) / 100.f;
-                    factor = std::min(1.f, factor);
-                    vec.x() *= factor;
-                    vec.y() *= factor;
+                    // Terrain contact grace retains sprint speed as well as
+                    // its pose. Actual jumps/falls use native air control.
+                    if (!(mEldenCombatActive && stats.getEldenCombat().sprinting()))
+                    {
+                        static const float fJumpMoveBase = gmst.find("fJumpMoveBase")->mValue.getFloat();
+                        static const float fJumpMoveMult = gmst.find("fJumpMoveMult")->mValue.getFloat();
+                        float factor = fJumpMoveBase
+                            + fJumpMoveMult * mPtr.getClass().getSkill(mPtr, ESM::Skill::Acrobatics) / 100.f;
+                        factor = std::min(1.f, factor);
+                        vec.x() *= factor;
+                        vec.y() *= factor;
+                    }
                     vec.z() = 0.0f;
                 }
                 // Started a jump.
                 else if (mJumpState != JumpState_InAir && vec.z() > 0.f)
                 {
                     mInJump = true;
-                    if (vec.x() == 0 && vec.y() == 0)
+                    if (mEldenJumpMovement.pending())
+                    {
+                        const auto launch = mEldenJumpMovement.launch(vec.x(), vec.y(), jumpHeight);
+                        vec.set(launch[0], launch[1], launch[2]);
+                        eldenJumpLaunched = true;
+                    }
+                    else if (vec.x() == 0 && vec.y() == 0)
                         vec.z() = jumpHeight;
                     else
                     {
@@ -2356,7 +3417,7 @@ namespace MWMechanics
                 {
                     // It seems only bipedal actors use turning animations.
                     // Also do not use turning animations in the first-person view and when sneaking.
-                    if (!sneak && !isFirstPersonPlayer && isBiped)
+                    if (!sneak && !isFirstPersonPlayer && isBiped && !useEldenNativeFacing())
                     {
                         if (effectiveRotation > 0.f)
                             movestate = inwater ? CharState_SwimTurnRight : CharState_TurnRight;
@@ -2396,7 +3457,8 @@ namespace MWMechanics
                 {
                     mTurnAnimationThreshold = 0.05f;
                 }
-                else if (movestate == CharState_None && isTurning() && mTurnAnimationThreshold > 0)
+                else if (movestate == CharState_None && isTurning() && mTurnAnimationThreshold > 0
+                    && !useEldenNativeFacing())
                 {
                     movestate = mMovementState;
                 }
@@ -2421,7 +3483,26 @@ namespace MWMechanics
 
             if (!mSkipAnim)
             {
+                if (mEldenCombatActive && !isBiped && !mAnimation->hasEldenAnimation())
+                {
+                    // Path steering and world-space smoothing can request a
+                    // direction absent from a native creature's rig. Select a
+                    // usable gait without changing that velocity or waypoint.
+                    constexpr std::array<std::array<CharacterState, 4>, 5> gaits{ {
+                        { CharState_WalkForward, CharState_WalkBack, CharState_WalkLeft, CharState_WalkRight },
+                        { CharState_RunForward, CharState_RunBack, CharState_RunLeft, CharState_RunRight },
+                        { CharState_SwimWalkForward, CharState_SwimWalkBack, CharState_SwimWalkLeft,
+                            CharState_SwimWalkRight },
+                        { CharState_SwimRunForward, CharState_SwimRunBack, CharState_SwimRunLeft,
+                            CharState_SwimRunRight },
+                        { CharState_SneakForward, CharState_SneakBack, CharState_SneakLeft, CharState_SneakRight },
+                    } };
+                    const auto supported = getSupportedMovementDirections(movestate);
+                    for (const auto& gait : gaits)
+                        movestate = nativeMovementAnimation(movestate, gait, supported);
+                }
                 refreshCurrentAnims(idlestate, movestate, jumpstate, updateWeaponState());
+                updateEldenCombatAnimations();
                 updateIdleStormState(inwater);
             }
 
@@ -2448,7 +3529,7 @@ namespace MWMechanics
             {
                 if (!isKnockedDown() && !isKnockedOut())
                 {
-                    if (rot != osg::Vec3f())
+                    if (rot != osg::Vec3f() && !(mEldenCombatActive && mEldenUpdate.mFrozen))
                         world->rotateObject(mPtr, rot, true);
                 }
                 else // avoid z-rotating for knockdown
@@ -2484,8 +3565,31 @@ namespace MWMechanics
             }
         }
 
-        osg::Vec3f movementFromAnimation
-            = mAnimation->runAnimation(mSkipAnim && !isScriptedAnimPlaying() ? 0.f : duration);
+        const bool combatFrozen = mEldenCombatActive && cls.isActor() && !cls.getCreatureStats(mPtr).isDead()
+            && (mEldenUpdate.mFrozen || cls.getCreatureStats(mPtr).getEldenCombat().hitStopRemaining() > 0.f);
+        const float animationDuration = mEldenCombatActive && cls.isActor() && !cls.getCreatureStats(mPtr).isDead()
+            ? mEldenUpdate.mAdvancedSeconds : duration;
+        float poseDuration = (mSkipAnim && !isScriptedAnimPlaying()) || combatFrozen ? 0.f : animationDuration;
+        if (mEldenMeleeActive && !mSkipAnim && !combatFrozen)
+        {
+            const auto& combat = cls.getCreatureStats(mPtr).getEldenCombat();
+            if (!combat.definition().mNativeAnimation.empty()
+                && mCurrentWeapon == combat.definition().mNativeAnimation)
+            {
+                // A new swing may start partway through a slow update. Advance
+                // its native track to the same clock as its hit window, rather
+                // than advancing the fresh animation by the whole update again.
+                const float from = mAnimation->getTextKeyTime(mCurrentWeapon + ": start");
+                const float current = mAnimation->getCurrentTime(mCurrentWeapon);
+                if (from >= 0.f && current >= from)
+                    poseDuration = std::max(0.f, from + combat.frame() / EldenCombat::AnimationFps - current);
+            }
+        }
+        updateEldenPose(poseDuration, movement);
+        osg::Vec3f movementFromAnimation = mAnimation->runAnimation(poseDuration);
+
+        if (cls.isActor() && !cls.getCreatureStats(mPtr).isDead())
+            hitEldenCombat();
 
         if (mPtr.getClass().isActor() && !isScriptedAnimPlaying())
         {
@@ -2537,10 +3641,25 @@ namespace MWMechanics
                 }
             }
 
+            if (mEldenCombatActive && !cls.getCreatureStats(mPtr).isDead())
+            {
+                EldenCombat::limitMovement(movement, mEldenUpdate, eldenJumpLaunched, combatFrozen,
+                    isMovementAnimationControlled(), duration);
+                // 70 Morrowind units/metre matches the lock-on adapter. Collision,
+                // slopes, walls and gravity still pass through OpenMW physics.
+                if (duration > 0.f && !combatFrozen && !eldenJumpLaunched)
+                {
+                    movement.x() += mEldenUpdate.mDisplacementX * 70.f / duration;
+                    movement.y() += mEldenUpdate.mDisplacementY * 70.f / duration;
+                }
+            }
             movement.x() *= scale;
             movement.y() *= scale;
             world->queueMovement(mPtr, movement);
         }
+
+        if (isPlayer)
+            world->setActorMovementIntent(mPtr, hasMovementIntent);
 
         mSkipAnim = false;
 
@@ -2789,6 +3908,21 @@ namespace MWMechanics
         if (mHitState != CharState_None || mDeathState != CharState_None)
             return true;
 
+        // Native sheathed idle/walk tracks retain their own displacement.
+        // Drawn armaments and imported actions/gaits own their velocity.
+        if (mEldenCombatActive && mAnimation->hasEldenAnimation())
+        {
+            const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+            const auto& input = stats.getEldenCombatInput();
+            const auto& combat = stats.getEldenCombat();
+            const bool running = stats.getStance(CreatureStats::Stance_Run)
+                && mPtr.getClass().getMovementSettings(mPtr).mSpeedFactor > 0.f;
+            const bool equipped = mAnimation->hasEldenEmbeddedSpear() || stats.getDrawState() == DrawState::Weapon;
+            if (combat.action() != EldenCombat::Action::Idle || input.mCrouching
+                || equipped || running || combat.sprinting() || (!input.mGrounded && !input.mFlying))
+                return false;
+        }
+
         if (Settings::game().mPlayerMovementIgnoresAnimation && mPtr == getPlayer())
             return false;
 
@@ -2828,11 +3962,28 @@ namespace MWMechanics
         // because we disabled attack animations anyway.
         mCanCast = false;
         mCastingScriptedSpell = false;
+        mEldenSpellAnimation.reset();
+        mEldenCastingItemId.reset();
         setAttackingOrSpell(false);
+        if (mPtr.getClass().isActor() && mEldenCombatActive)
+        {
+            auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+            stats.getEldenCombat().reset(true);
+            stats.getEldenGripTransition().reset();
+            stats.getEldenCombat().setVitals(stats.getFatigue().getCurrent(), stats.getFatigue().getModified());
+            auto& input = stats.getEldenCombatInput();
+            input.mLight = input.mHeavy = input.mGuard = input.mDodge = input.mJump = input.mCritical = {};
+            input.mSprint = false;
+            mEldenUpdate = {};
+            mEldenAiAttackHeld = false;
+            mEldenJumpMovement.reset(mPtr.getClass().getMovementSettings(mPtr).mPosition[2]);
+            clearStateAnimation(mEldenDodgeAnimation);
+        }
         if (mUpperBodyState != UpperBodyState::None)
             mUpperBodyState = UpperBodyState::WeaponEquipped;
 
         refreshCurrentAnims(mIdleState, mMovementState, mJumpState, true);
+        updateEldenCombatAnimations();
 
         if (mDeathState != CharState_None)
         {
@@ -2848,7 +3999,16 @@ namespace MWMechanics
     {
         if (mDeathState == CharState_None)
         {
+            if (mEldenGuardAnimation)
+                mAnimation->disable("shield");
             playRandomDeath();
+            clearStateAnimation(mEldenDodgeAnimation);
+            mEldenCombatActive = false;
+            mEldenMeleeActive = false;
+            mEldenGuardAnimation = false;
+            mEldenCriticalPending = false;
+            mEldenUpdate = {};
+            mEldenJumpMovement.reset(mPtr.getClass().getMovementSettings(mPtr).mPosition[2]);
             resetCurrentIdleState();
             return Result_DeathAnimStarted;
         }
@@ -2870,6 +4030,7 @@ namespace MWMechanics
             return;
 
         resetCurrentDeathState();
+        mEldenJumpMovement.reset(mPtr.getClass().getMovementSettings(mPtr).mPosition[2]);
         mWeaponTypeId = {};
     }
 
@@ -2954,6 +4115,11 @@ namespace MWMechanics
                 alpha *= std::clamp(1.f - chameleon / 100.f, 0.25f, 0.75f);
             }
         }
+
+        // Keep the blocker visible while the player passes through. Compose with
+        // native invisibility/chameleon and distance fading; this is not a spell.
+        if (MWBase::Environment::get().getWorld()->isActorPassingThroughPlayer(mPtr))
+            alpha *= 0.25f;
 
         // TODO: implement a dithering shader rather than just change object transparency.
         mAnimation->setAlpha(visibility, alpha);
@@ -3208,6 +4374,11 @@ namespace MWMechanics
 
     MWWorld::MovementDirectionFlags CharacterController::getSupportedMovementDirections() const
     {
+        return getSupportedMovementDirections(mMovementState);
+    }
+
+    MWWorld::MovementDirectionFlags CharacterController::getSupportedMovementDirections(CharacterState state) const
+    {
         if (!mAnimation)
             return 0;
         using namespace std::string_view_literals;
@@ -3220,7 +4391,7 @@ namespace MWMechanics
         constexpr std::array run = { "run"sv, "walk"sv };
         constexpr std::array swimRun = { "swimrun"sv, "run"sv, "walk"sv };
         constexpr std::array swim = { "swim"sv };
-        switch (mMovementState)
+        switch (state)
         {
             case CharState_None:
             case CharState_SpecialIdle:

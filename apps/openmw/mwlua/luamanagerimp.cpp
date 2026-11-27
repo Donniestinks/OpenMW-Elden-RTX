@@ -37,6 +37,10 @@
 #include <components/misc/framestats.hpp>
 #include <components/settings/values.hpp>
 
+#include "../mwmechanics/creaturestats.hpp"
+#include "../mwmechanics/eldencombat.hpp"
+#include "../mwworld/class.hpp"
+
 #include "luabindings.hpp"
 #include "playerscripts.hpp"
 #include "userdataserializer.hpp"
@@ -741,6 +745,13 @@ namespace MWLua
             data["damage"] = damageTable;
             data["hitPos"] = Misc::Convert::toGlm(hitPos);
             data["successful"] = successful;
+            // Physical Elden hits already resolved stance and their timed hit
+            // reaction. The default Lua handler must not add a random knockdown.
+            if ((sourceType == MWMechanics::DamageSourceType::Melee
+                    || sourceType == MWMechanics::DamageSourceType::Ranged)
+                && MWMechanics::useEldenCombat(victim)
+                && victim.getClass().getCreatureStats(victim).isEldenCombatActive())
+                data["ignoreStagger"] = true;
             switch (sourceType)
             {
                 case MWMechanics::DamageSourceType::Unspecified:

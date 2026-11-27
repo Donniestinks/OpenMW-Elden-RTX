@@ -17,6 +17,7 @@ namespace MWInput
         ActionManager(BindingsManager* bindingsManager, MWRender::Renderer& renderer);
 
         void update(float dt);
+        void clearCombatInput();
 
         void executeAction(std::int32_t action);
 
@@ -39,6 +40,7 @@ namespace MWInput
 
     private:
         void handleGuiArrowKey(std::int32_t action);
+        void updateCombatInput();
 
         BindingsManager* mBindingsManager;
         MWRender::Renderer& mRenderer;

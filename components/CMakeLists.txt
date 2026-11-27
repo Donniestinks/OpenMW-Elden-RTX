@@ -138,6 +138,41 @@ target_sources(
 target_sources(
     openmw-components
     PRIVATE
+        eldencombat/aitactics.cpp
+        eldencombat/animations.cpp
+        eldencombat/combat.cpp
+    PUBLIC
+        FILE_SET HEADERS
+            FILES
+                eldencombat/aitactics.hpp
+                eldencombat/animations.hpp
+                eldencombat/bossarts.hpp
+                eldencombat/bow.hpp
+                eldencombat/combat.hpp
+                eldencombat/creatureposes.hpp
+                eldencombat/grip.hpp
+                eldencombat/guard.hpp
+                eldencombat/jumpmovement.hpp
+                eldencombat/landingmovement.hpp
+                eldencombat/locomotion.hpp
+                eldencombat/nativeattack.hpp
+                eldencombat/spellcasting.hpp
+                eldencombat/throwing.hpp
+                eldencombat/timingdata.hpp
+                eldencombat/weapondamage.hpp
+)
+# A timing table generated locally from the user's Elden Ring installation, when there is one.
+if(OPENMW_ELDENCOMBAT_COMPILED_TIMINGS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/eldencombat/imported_timings.hpp")
+    set_source_files_properties(
+        eldencombat/combat.cpp
+        PROPERTIES
+            COMPILE_DEFINITIONS OPENMW_ELDENCOMBAT_IMPORTED_TIMINGS
+    )
+endif()
+
+target_sources(
+    openmw-components
+    PRIVATE
         compiler/controlparser.cpp
         compiler/declarationparser.cpp
         compiler/discardparser.cpp

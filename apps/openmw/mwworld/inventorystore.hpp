@@ -77,6 +77,7 @@ namespace MWWorld
         void initSlots(TSlots& slots);
 
         void fireEquipmentChangedEvent();
+        void resetEldenGrip(int slot);
 
         void storeEquipmentState(
             const MWWorld::LiveCellRefBase& ref, std::size_t index, ESM::InventoryState& inventory) const override;

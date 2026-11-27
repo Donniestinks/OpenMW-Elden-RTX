@@ -35,6 +35,11 @@ namespace Resource
     class ResourceSystem;
 }
 
+namespace EldenCombat
+{
+    class AnimationBank;
+}
+
 namespace SceneUtil
 {
     struct KeyframeHolder;
@@ -51,6 +56,7 @@ namespace MWRender
     class ResetAccumRootCallback;
     class RotateController;
     class TransparencyUpdater;
+    class EldenAnimation;
 
     using ActiveControllersVector = std::vector<std::pair<osg::ref_ptr<osg::Node>, osg::ref_ptr<osg::Callback>>>;
 
@@ -216,6 +222,10 @@ namespace MWRender
         mutable NodeMap mNodeMap;
         mutable bool mNodeMapCreated;
 
+        std::shared_ptr<const EldenCombat::AnimationBank> mEldenAnimationBank;
+        std::unique_ptr<EldenAnimation> mEldenAnimation;
+        bool mEldenBowAnimation = false;
+
         MWWorld::Ptr mPtr;
 
         Resource::ResourceSystem* mResourceSystem;
@@ -232,6 +242,7 @@ namespace MWRender
         float mUpperBodyYawRadians;
         float mLegsYawRadians;
         float mBodyPitchRadians;
+        std::optional<float> mEldenNativeYaw;
 
         osg::ref_ptr<RotateController> addRotateController(std::string_view bone);
 
@@ -311,6 +322,8 @@ namespace MWRender
          * be necessary to ensure correct ordering.
          */
         virtual void addControllers();
+        // View-specific corrections (e.g. first-person camera offset) run after sampled body poses.
+        virtual void addPostPoseControllers() {}
 
         void removeFromSceneImpl();
 
@@ -448,6 +461,16 @@ namespace MWRender
 
         virtual osg::Vec3f runAnimation(float duration);
 
+        // The combat controller owns this clock, including hit-stop and weapon speed.
+        bool hasEldenAnimation() const { return mEldenAnimation != nullptr; }
+        bool hasEldenEmbeddedSpear() const;
+        bool playEldenAnimation(std::string_view clip, float frame, bool loop, float duration, float yaw = 0.f,
+            std::string_view leftArm = {}, std::string_view rightArm = {}, std::string_view grip = {},
+            bool upperBodyOnly = false, bool bow = false, float bowDraw = 0.f,
+            std::string_view gripChange = {}, float gripChangeFrame = 0.f);
+        void clearEldenAnimation();
+        float getEldenAnimationLength(std::string_view clip) const;
+
         void setLoopingEnabled(std::string_view groupname, bool enabled);
 
         /// This is typically called as part of runAnimation, but may be called manually if needed.
@@ -480,6 +503,7 @@ namespace MWRender
         virtual void setVampire(bool vampire) {}
         void setAlpha(float actorFade, float alpha);
         virtual void setPitchFactor(float factor) {}
+        virtual float getPitchFactor() const { return 0.f; }
         virtual void attachArrow() {}
         virtual void detachArrow() {}
         virtual void releaseArrow(float attackStrength, float attackWindUp) {}
@@ -496,6 +520,9 @@ namespace MWRender
 
         virtual void setUpperBodyYawRadians(float v) { mUpperBodyYawRadians = v; }
         virtual void setLegsYawRadians(float v) { mLegsYawRadians = v; }
+        // Visual facing for native poses under the Elden camera controls. This
+        // leaves native articulation state and animation displacement intact.
+        virtual void setEldenNativeYaw(std::optional<float> yaw) { mEldenNativeYaw = yaw; }
         virtual float getUpperBodyYawRadians() const { return mUpperBodyYawRadians; }
         virtual float getLegsYawRadians() const { return mLegsYawRadians; }
         virtual void setBodyPitchRadians(float v) { mBodyPitchRadians = v; }

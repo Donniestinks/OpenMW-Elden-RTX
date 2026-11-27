@@ -61,6 +61,7 @@
 #include <components/widgets/settlingscrollbar.hpp>
 #include <components/widgets/sharedstatebutton.hpp>
 
+#include "../mwinput/actions.hpp"
 #include "confirmationdialog.hpp"
 #include "weightedsearch.hpp"
 #include "windowbase.hpp"
@@ -265,6 +266,7 @@ namespace MWGui
         : WindowBase("openmw_settings_window.layout")
         , mUpscalers(upscalers)
         , mKeyboardMode(true)
+        , mEldenControls(Settings::game().mEldenRingCombat)
         , mCurrentPage(static_cast<std::size_t>(-1))
         , mCfgMgr(cfgMgr)
     {
@@ -299,6 +301,9 @@ namespace MWGui
         getWidget(mResetControlsButton, "ResetControlsButton");
         getWidget(mKeyboardSwitch, "KeyboardButton");
         getWidget(mControllerSwitch, "ControllerButton");
+        getWidget(mAllControlsSwitch, "AllControlsButton");
+        getWidget(mEldenControlsSwitch, "EldenControlsButton");
+        getWidget(mEldenControlsHelp, "EldenControlsHelp");
         getWidget(mPrimaryLanguage, "PrimaryLanguage");
         getWidget(mSecondaryLanguage, "SecondaryLanguage");
         getWidget(mGmstOverridesL10n, "GmstOverridesL10nButton");
@@ -341,6 +346,10 @@ namespace MWGui
         mKeyboardSwitch->eventMouseButtonClick += MyGUI::newDelegate(this, &SettingsWindow::onKeyboardSwitchClicked);
         mControllerSwitch->eventMouseButtonClick
             += MyGUI::newDelegate(this, &SettingsWindow::onControllerSwitchClicked);
+        mAllControlsSwitch->eventMouseButtonClick
+            += MyGUI::newDelegate(this, &SettingsWindow::onControlsCategoryClicked);
+        mEldenControlsSwitch->eventMouseButtonClick
+            += MyGUI::newDelegate(this, &SettingsWindow::onControlsCategoryClicked);
 
         mPrimaryLanguage->eventComboChangePosition
             += MyGUI::newDelegate(this, &SettingsWindow::onPrimaryLanguageChanged);
@@ -735,6 +744,13 @@ namespace MWGui
         resetScrollbars();
     }
 
+    void SettingsWindow::onControlsCategoryClicked(MyGUI::Widget* sender)
+    {
+        mEldenControls = sender == mEldenControlsSwitch;
+        updateControlsBox();
+        resetScrollbars();
+    }
+
     void SettingsWindow::updateControlsBox()
     {
         while (mControlsBox->getChildCount())
@@ -742,8 +758,17 @@ namespace MWGui
 
         MWBase::Environment::get().getWindowManager()->removeStaticMessageBox();
         const auto inputManager = MWBase::Environment::get().getInputManager();
-        const auto& actions
-            = mKeyboardMode ? inputManager->getActionKeySorting() : inputManager->getActionControllerSorting();
+        // Shared actions use the same binding IDs in both views, so changing
+        // attack, interaction or jump here also updates the ordinary controls.
+        using namespace MWInput;
+        static const std::initializer_list<int> eldenActions{ A_Use, A_HeavyAttack, A_HeavyModifier, A_Block,
+            A_Dodge, A_Jump, A_Sneak, A_Run, A_Activate, A_TwoHand, A_TwoHandLeft, A_LockOn,
+            A_CriticalAttack, A_CycleWeaponRight, A_CycleOffhand, A_ToggleWeapon, A_ToggleSpell };
+        const auto& actions = mEldenControls ? eldenActions
+            : (mKeyboardMode ? inputManager->getActionKeySorting() : inputManager->getActionControllerSorting());
+        mAllControlsSwitch->setStateSelected(!mEldenControls);
+        mEldenControlsSwitch->setStateSelected(mEldenControls);
+        mEldenControlsHelp->setVisible(mEldenControls);
 
         for (const std::int32_t& action : actions)
         {
@@ -824,6 +849,13 @@ namespace MWGui
     void SettingsWindow::layoutControlsBox()
     {
         const std::int32_t h = MWBase::Environment::get().getWindowManager()->getFontSize() + 2;
+        const int helpHeight = mEldenControlsHelp->getTextSize().height + 8;
+        mEldenControlsHelp->setSize(mEldenControlsHelp->getWidth(), helpHeight);
+        auto* box = mControlsBox->getParent();
+        const int bottom = box->getTop() + box->getHeight();
+        const int top = mEldenControlsHelp->getTop() + (mEldenControls ? helpHeight + 4 : 0);
+        box->setCoord(box->getLeft(), top, box->getWidth(), std::max(32, bottom - top));
+
         const std::int32_t w = mControlsBox->getWidth() - 28;
         const std::int32_t noWidgetsInRow = 2;
         const std::int32_t totalH = static_cast<std::int32_t>(mControlsBox->getChildCount() / noWidgetsInRow) * h;

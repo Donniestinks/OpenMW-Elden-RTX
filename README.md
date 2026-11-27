@@ -1,3 +1,6 @@
+> **This branch merges OpenMW RTX with the Elden Ring combat fork.** See [COMBINED.md](COMBINED.md) for what was
+> changed, and [README.eldenring.md](README.eldenring.md) for the combat fork's own README.
+
 # OpenMW RTX
 
 A fork of [OpenMW](https://openmw.org) that makes Morrowind work your GPU hard again: ray-traced lighting and

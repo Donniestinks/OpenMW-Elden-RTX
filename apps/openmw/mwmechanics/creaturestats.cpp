@@ -181,6 +181,11 @@ namespace MWMechanics
                 mTimeOfDeath = MWBase::Environment::get().getWorld()->getTimeStamp();
 
             mDead = true;
+            mEldenCombat.setDead(true);
+            mEldenBossArt.reset();
+            mEldenGripTransition.reset();
+            mEldenCombatInput = {};
+            mEldenCombatActive = false;
 
             mDynamic[index].setCurrent(0);
         }
@@ -265,6 +270,11 @@ namespace MWMechanics
             mDynamic[0].setCurrent(mDynamic[0].getBase());
             mDead = false;
             mDeathAnimationFinished = false;
+            mEldenCombat.reset();
+            mEldenBossArt.reset();
+            mEldenGripTransition.reset();
+            mEldenCombatInput = {};
+            mEldenCombatActive = false;
         }
     }
 
@@ -535,6 +545,8 @@ namespace MWMechanics
         state.mLastHitObject = mLastHitObject;
         state.mLastHitAttemptObject = mLastHitAttemptObject;
         state.mRecalcDynamicStats = false;
+        state.mEldenTwoHanded = mEldenCombatInput.mTwoHanded;
+        state.mEldenTwoHandedLeft = mEldenCombatInput.mTwoHanded && mEldenCombatInput.mTwoHandedLeft;
         state.mDrawState = static_cast<std::int32_t>(mDrawState);
         state.mLevel = mLevel;
         state.mDeathAnimation = mDeathAnimation;
@@ -557,6 +569,13 @@ namespace MWMechanics
 
     void CreatureStats::readState(const ESM::CreatureStats& state)
     {
+        mEldenCombat.reset();
+        mEldenBossArt.reset();
+        mEldenGripTransition.reset();
+        mEldenCombatInput = {};
+        mEldenCombatInput.mTwoHanded = state.mEldenTwoHanded;
+        mEldenCombatInput.mTwoHandedLeft = state.mEldenTwoHanded && state.mEldenTwoHandedLeft;
+        mEldenCombatActive = false;
         if (!state.mMissingACDT)
         {
             for (const auto& [attribute, value] : state.mAttributes)

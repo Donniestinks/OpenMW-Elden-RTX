@@ -6,6 +6,11 @@
 #include <apps/openmw/mwrender/animation.hpp>
 #include <apps/openmw/mwworld/ptr.hpp>
 #include <components/esm3/loadweap.hpp>
+#include <components/eldencombat/animations.hpp>
+#include <components/eldencombat/combat.hpp>
+#include <components/eldencombat/jumpmovement.hpp>
+#include <components/eldencombat/locomotion.hpp>
+#include <components/eldencombat/spellcasting.hpp>
 
 namespace MWWorld
 {
@@ -153,6 +158,8 @@ namespace MWMechanics
         bool mAdjustMovementAnimSpeed{ false };
         bool mMovementAnimationHasMovement{ false };
 
+        MWWorld::MovementDirectionFlags getSupportedMovementDirections(CharacterState state) const;
+
         CharacterState mDeathState{ CharState_None };
         std::string mCurrentDeath;
         bool mFloatToSurface{ true };
@@ -176,6 +183,27 @@ namespace MWMechanics
         MWWorld::Ptr mAttackVictim;
         osg::Vec3f mAttackHitPos;
         bool mAttackSuccess{ false };
+
+        bool mEldenCombatActive{ false };
+        bool mEldenMeleeActive{ false };
+        bool mEldenAiAttackHeld{ false };
+        bool mEldenGuardAnimation{ false };
+        bool mEldenCriticalPending{ false };
+        MWWorld::Ptr mEldenOffhand;
+        std::uint64_t mEldenAnimationSequence{ 0 };
+        std::optional<EldenCombat::NativeAttackTiming> mEldenNativeAttack;
+        std::optional<std::uint64_t> mEldenNativeAttackSequence;
+        EldenCombat::Action mEldenAnimationAction{ EldenCombat::Action::Idle };
+        EldenCombat::Update mEldenUpdate;
+        EldenCombat::JumpMovement mEldenJumpMovement;
+        std::string mEldenDodgeAnimation;
+        float mEldenPoseTime{ 0.f };
+        float mEldenStridePhase{ 0.f };
+        EldenCombat::LocomotionAnimationState mEldenLocomotion;
+        EldenCombat::GroundContactGrace mEldenGroundContact;
+        EldenCombat::IdleFacing mEldenIdleFacing;
+        std::optional<EldenCombat::SpellAnimation> mEldenSpellAnimation;
+        std::optional<ESM::FormId> mEldenCastingItemId;
 
         bool mSkipAnim{ false };
 
@@ -215,6 +243,11 @@ namespace MWMechanics
         void refreshIdleAnims(CharacterState idle, bool force = false);
 
         bool updateWeaponState();
+        void updateEldenCombat(float duration);
+        void updateEldenCombatAnimations();
+        void updateEldenPose(float duration, const osg::Vec3f& movement);
+        bool useEldenNativeFacing() const;
+        void hitEldenCombat();
         void updateIdleStormState(bool inwater) const;
 
         std::string chooseRandomAttackAnimation() const;

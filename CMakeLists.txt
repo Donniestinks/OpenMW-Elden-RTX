@@ -17,6 +17,85 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # The tree has no C++20 modules, and CMP0155's scan would preprocess every file twice.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
+# The engine-independent combat tests can run without graphics/audio dependencies.
+option(BUILD_ELDENCOMBAT_ONLY "Configure only the standalone Elden combat tests" OFF)
+option(BUILD_ELDENCOMBAT_TESTS "Build standalone Elden combat tests" OFF)
+option(OPENMW_ELDENCOMBAT_COMPILED_TIMINGS "Embed a local game-derived timing header (disable for redistribution)" ON)
+if(BUILD_ELDENCOMBAT_ONLY OR BUILD_ELDENCOMBAT_TESTS)
+    enable_testing()
+    add_executable(eldencombat-tests components/eldencombat/combat.cpp components/eldencombat/tests.cpp)
+    add_test(NAME eldencombat COMMAND eldencombat-tests)
+    add_executable(eldenbossarts-tests components/eldencombat/combat.cpp components/eldencombat/bossarttests.cpp)
+    add_test(NAME eldenbossarts COMMAND eldenbossarts-tests)
+    add_executable(eldenrollweight-tests components/eldencombat/combat.cpp components/eldencombat/rollweighttests.cpp)
+    add_test(NAME eldenrollweight COMMAND eldenrollweight-tests)
+    add_executable(eldendamage-tests components/eldencombat/combat.cpp components/eldencombat/damagetests.cpp)
+    add_test(NAME eldendamage COMMAND eldendamage-tests)
+    add_executable(eldenjump-tests components/eldencombat/combat.cpp CI/eldenring-test-jump.cpp)
+    target_include_directories(eldenjump-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME eldenjump COMMAND eldenjump-tests)
+    add_executable(eldenanimation-tests components/eldencombat/animations.cpp components/eldencombat/animationtests.cpp)
+    add_test(NAME eldenanimation COMMAND eldenanimation-tests)
+    add_executable(eldenlocomotion-tests components/eldencombat/animations.cpp CI/eldenring-test-locomotion.cpp)
+    target_include_directories(eldenlocomotion-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME eldenlocomotion COMMAND eldenlocomotion-tests)
+    add_executable(eldenspellcasting-tests components/eldencombat/animations.cpp CI/eldenring-test-spellcasting.cpp)
+    target_include_directories(eldenspellcasting-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME eldenspellcasting COMMAND eldenspellcasting-tests)
+    add_executable(eldenthrowing-tests components/eldencombat/animations.cpp CI/eldenring-test-throwing.cpp)
+    target_include_directories(eldenthrowing-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME eldenthrowing COMMAND eldenthrowing-tests)
+    add_executable(eldenbow-tests components/eldencombat/animations.cpp CI/eldenring-test-bow.cpp)
+    target_include_directories(eldenbow-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME eldenbow COMMAND eldenbow-tests)
+    add_executable(eldeninput-tests components/eldencombat/inputtests.cpp)
+    target_include_directories(eldeninput-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME eldeninput COMMAND eldeninput-tests)
+    add_executable(eldenai-tests components/eldencombat/combat.cpp
+        components/eldencombat/aitactics.cpp components/eldencombat/aitests.cpp)
+    add_test(NAME eldenai COMMAND eldenai-tests)
+    add_executable(eldennavigation-tests CI/eldenring-test-navigation.cpp)
+    target_include_directories(eldennavigation-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME eldennavigation COMMAND eldennavigation-tests)
+    add_executable(eldenactorpassthrough-tests CI/eldenring-test-actor-passthrough.cpp)
+    target_include_directories(eldenactorpassthrough-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME eldenactorpassthrough COMMAND eldenactorpassthrough-tests)
+    add_executable(eldentimingdata-tests components/eldencombat/combat.cpp components/eldencombat/timingdatatests.cpp)
+    add_test(NAME eldentimingdata COMMAND eldentimingdata-tests)
+    if(OPENMW_ELDENCOMBAT_COMPILED_TIMINGS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/components/eldencombat/imported_timings.hpp")
+        target_compile_definitions(eldenjump-tests PRIVATE OPENMW_ELDENCOMBAT_IMPORTED_TIMINGS)
+        # Keep the fallback behavior suite independent of local game data.
+        # Compile another controller with the real table to verify imported routing.
+        add_executable(eldencombat-imported-tests
+            components/eldencombat/combat.cpp components/eldencombat/animations.cpp components/eldencombat/importedtests.cpp)
+        target_compile_definitions(eldencombat-imported-tests PRIVATE OPENMW_ELDENCOMBAT_IMPORTED_TIMINGS)
+        add_test(NAME eldencombat-imported COMMAND eldencombat-imported-tests)
+        add_executable(eldenbossarts-imported-tests
+            components/eldencombat/combat.cpp components/eldencombat/bossarttests.cpp)
+        target_compile_definitions(eldenbossarts-imported-tests PRIVATE OPENMW_ELDENCOMBAT_IMPORTED_TIMINGS)
+        add_test(NAME eldenbossarts-imported COMMAND eldenbossarts-imported-tests)
+        add_executable(eldenrollweight-imported-tests
+            components/eldencombat/combat.cpp components/eldencombat/rollweighttests.cpp)
+        target_compile_definitions(eldenrollweight-imported-tests PRIVATE OPENMW_ELDENCOMBAT_IMPORTED_TIMINGS)
+        add_test(NAME eldenrollweight-imported COMMAND eldenrollweight-imported-tests)
+        add_executable(eldendamage-imported-tests
+            components/eldencombat/combat.cpp components/eldencombat/damagetests.cpp)
+        target_compile_definitions(eldendamage-imported-tests PRIVATE OPENMW_ELDENCOMBAT_IMPORTED_TIMINGS)
+        add_test(NAME eldendamage-imported COMMAND eldendamage-imported-tests)
+        add_executable(eldenai-imported-tests components/eldencombat/combat.cpp
+            components/eldencombat/aitactics.cpp components/eldencombat/aitests.cpp)
+        target_compile_definitions(eldenai-imported-tests PRIVATE OPENMW_ELDENCOMBAT_IMPORTED_TIMINGS)
+        add_test(NAME eldenai-imported COMMAND eldenai-imported-tests)
+        add_executable(eldentimingdata-imported-tests
+            components/eldencombat/combat.cpp components/eldencombat/timingdatatests.cpp)
+        target_compile_definitions(eldentimingdata-imported-tests PRIVATE OPENMW_ELDENCOMBAT_IMPORTED_TIMINGS)
+        add_test(NAME eldentimingdata-imported COMMAND eldentimingdata-imported-tests)
+    endif()
+endif()
+if(BUILD_ELDENCOMBAT_ONLY)
+    return()
+endif()
+
 # Every preset names ccache, and a box without it compiles without it rather than failing every
 # compile: a release's runner keeps no cache and has none installed.
 foreach(language C CXX)
@@ -68,6 +147,30 @@ if(CMAKE_INTERPROCEDURAL_OPTIMIZATION)
 endif()
 
 include(cmake/Dependencies.cmake)
+
+if(BUILD_ELDENCOMBAT_TESTS)
+    add_executable(eldenretarget-tests CI/eldenring-test-retarget.cpp components/eldencombat/animations.cpp)
+    target_include_directories(eldenretarget-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    # osg::Quat's inline methods are DLL imports in the Windows headers.
+    target_link_libraries(eldenretarget-tests PRIVATE OpenSceneGraph::osg OpenSceneGraph::OpenThreads)
+    add_test(NAME eldenretarget COMMAND eldenretarget-tests)
+    add_executable(eldengrip-tests CI/eldenring-test-grip.cpp)
+    target_include_directories(eldengrip-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(eldengrip-tests PRIVATE OpenSceneGraph::osg OpenSceneGraph::OpenThreads)
+    add_test(NAME eldengrip COMMAND eldengrip-tests)
+    # Uses the production NIF retarget callbacks, without a window or game assets.
+    add_executable(eldenspear-tests CI/eldenring-test-spear.cpp
+        apps/openmw/mwrender/eldenanimation.cpp components/eldencombat/animations.cpp
+        components/nifosg/matrixtransform.cpp)
+    target_include_directories(eldenspear-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(eldenspear-tests PRIVATE OpenSceneGraph::osg OpenSceneGraph::OpenThreads)
+    add_test(NAME eldenspear COMMAND eldenspear-tests)
+    add_executable(eldengroundrecovery-tests CI/eldenring-test-ground-recovery.cpp
+        apps/openmw/mwphysics/contacttestwrapper.cpp)
+    target_include_directories(eldengroundrecovery-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(eldengroundrecovery-tests PRIVATE Bullet::Bullet Threads::Threads)
+    add_test(NAME eldengroundrecovery COMMAND eldengroundrecovery-tests)
+endif()
 
 # Every program and its resources in one folder of the build, which the install copies from.
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")

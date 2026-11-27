@@ -8,7 +8,11 @@
 #include <string>
 #include <vector>
 
+#include <components/eldencombat/combat.hpp>
 #include <components/sdlutil/events.hpp>
+
+#include "actions.hpp"
+#include "eldeninput.hpp"
 
 namespace MWInput
 {
@@ -47,6 +51,10 @@ namespace MWInput
         bool actionIsActive(std::int32_t id) const;
         float getActionValue(std::int32_t id) const; // returns value in range [0, 1]
 
+        // Press/release edges are latched so taps between simulation frames survive.
+        EldenCombat::Button consumeActionButton(int id);
+        void clearActionButtons();
+
         SDL_Gamepad* getControllerOrNull() const;
 
         void mousePressed(const SDL_MouseButtonEvent& arg, Uint8 deviceID);
@@ -77,6 +85,8 @@ namespace MWInput
 
     private:
         void setupSDLKeyMappings();
+        bool captureEldenAction(int action, bool down, EldenInput::Source source);
+        bool eldenInputEnabled() const;
 
         std::unique_ptr<InputControlSystem> mInputBinder;
         std::unique_ptr<BindingsListener> mListener;
@@ -87,5 +97,11 @@ namespace MWInput
 
         /// Each axis's value as the controls last heard it, at rest until they hear one.
         std::array<Sint16, SDL_GAMEPAD_AXIS_COUNT> mHeardAxes{};
+        EldenInput mEldenInput;
+        // Existing controls, including deliberately unbound ones, belong to the
+        // user's profile. Only missing action IDs receive migration defaults.
+        std::array<bool, A_Last> mLoadedControls{};
+        // Avoid dispatching a physical press twice when ICS updates its channel.
+        std::array<bool, A_Last> mCapturedActions{};
     };
 }

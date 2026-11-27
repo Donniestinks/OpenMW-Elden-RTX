@@ -23,6 +23,8 @@ set(BUILTIN_DATA_MW_FILES
     scripts/omw/combat/local.lua
     scripts/omw/combat/settingspage.lua
     scripts/omw/music/helpers.lua
+    scripts/omw/music/eldenring.lua
+    scripts/omw/music/eldenring_bosses.lua
     scripts/omw/music/music.lua
     scripts/omw/music/settings.lua
     scripts/omw/playerskillhandlers.lua
@@ -34,6 +36,11 @@ set(BUILTIN_DATA_MW_FILES
     scripts/omw/surfacelight/global.lua
     scripts/omw/surfacelight/player.lua
 )
+
+# Optional private record catalog generated from the user's Morrowind files.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/omw/music/eldenring_cells.lua")
+    list(APPEND BUILTIN_DATA_MW_FILES scripts/omw/music/eldenring_cells.lua)
+endif()
 
 foreach(f IN LISTS BUILTIN_DATA_MW_FILES)
     configure_file(

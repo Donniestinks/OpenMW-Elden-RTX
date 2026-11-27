@@ -97,7 +97,13 @@ namespace MWClass
             stack = true;
         }
         else
+        {
             slots.push_back((MWWorld::InventoryStore::Slot_CarriedRight));
+            // Elden grips are selected independently of Morrowind's weapon type.
+            // Spears, greatswords and other heavy melee weapons can occupy either hand.
+            if (Settings::game().mEldenRingCombat && weapClass == ESM::WeaponType::Melee)
+                slots.push_back(int(MWWorld::InventoryStore::Slot_CarriedLeft));
+        }
 
         return std::make_pair(slots, stack);
     }

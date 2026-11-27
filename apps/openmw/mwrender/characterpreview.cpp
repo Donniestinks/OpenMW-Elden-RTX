@@ -13,10 +13,13 @@
 #include <apps/openmw/mwworld/class.hpp>
 #include <apps/openmw/mwworld/inventorystore.hpp>
 #include <components/debug/debuglog.hpp>
+#include <components/eldencombat/combat.hpp>
 #include <components/fallback/fallback.hpp>
 #include <components/resource/resourcesystem.hpp>
 #include <components/sceneutil/nodecallback.hpp>
 #include <components/sceneutil/offscreenframing.hpp>
+#include "../mwmechanics/creaturestats.hpp"
+#include "../mwmechanics/eldencombat.hpp"
 
 #include "npcanimation.hpp"
 #include "offscreenview.hpp"
@@ -138,11 +141,28 @@ namespace MWRender
         if (!mAnimation.get())
             return;
 
+        MWWorld::InventoryStore& inv = mCharacter.getClass().getInventoryStore(mCharacter);
+        MWWorld::ContainerStoreIterator iter = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+        const auto& input = mCharacter.getClass().getCreatureStats(mCharacter).getEldenCombatInput();
+        const auto selected = input.mTwoHanded && input.mTwoHandedLeft
+            ? inv.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft) : iter;
+        const bool eldenEquipment = mAnimation->hasEldenAnimation() && MWMechanics::useEldenCombat(mCharacter)
+            && (selected == inv.end() || selected->getType() != ESM::Weapon::sRecordId
+                || MWMechanics::getWeaponType(selected->get<ESM::Weapon>()->mBase->mData.mType)->mWeaponClass
+                    == ESM::WeaponType::Melee);
+        std::string eldenStance;
+        if (eldenEquipment && selected != inv.end())
+        {
+            const auto config = MWMechanics::eldenCombatConfig(mCharacter);
+            eldenStance = EldenCombat::stanceAnimation(config.mWeaponClass, input.mTwoHanded, 0);
+            if (mAnimation->getEldenAnimationLength(eldenStance) <= 0.f)
+                eldenStance.clear();
+        }
+        mAnimation->clearEldenAnimation();
+        mAnimation->setEldenInventoryPreview(eldenEquipment);
         mAnimation->showWeapons(true);
         mAnimation->updateParts();
 
-        MWWorld::InventoryStore& inv = mCharacter.getClass().getInventoryStore(mCharacter);
-        MWWorld::ContainerStoreIterator iter = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
         std::string groupname = "inventoryhandtohand";
         bool showCarriedLeft = true;
         if (iter != inv.end())
@@ -178,6 +198,8 @@ namespace MWRender
             }
         }
 
+        if (eldenEquipment)
+            showCarriedLeft = !input.mTwoHanded || input.mTwoHandedLeft;
         mAnimation->showCarriedLeft(showCarriedLeft);
 
         mCurrentAnimGroup = std::move(groupname);
@@ -194,6 +216,10 @@ namespace MWRender
             mAnimation->disable("torch");
 
         mAnimation->runAnimation(0.0f);
+        // Equipped armaments are drawn in the preview. Finish the static pose
+        // fade so their attachments match the selected imported ready stance.
+        if (!eldenStance.empty())
+            mAnimation->playEldenAnimation(eldenStance, 0.f, true, 1.f, 0.f, {}, {}, eldenStance);
 
         setBlendMode();
 

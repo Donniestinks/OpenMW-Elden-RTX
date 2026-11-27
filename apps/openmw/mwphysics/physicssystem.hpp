@@ -17,9 +17,11 @@
 
 #include <apps/openmw/mwworld/ptr.hpp>
 #include <components/misc/framestats.hpp>
+#include <components/eldencombat/landingmovement.hpp>
 #include <components/vfs/pathutil.hpp>
 
 #include "collisiontype.hpp"
+#include "actorpassthrough.hpp"
 #include "raycasting.hpp"
 
 namespace Resource
@@ -73,9 +75,14 @@ namespace MWPhysics
 
     struct ActorFrameData
     {
-        ActorFrameData(Actor& actor, bool inert, bool waterCollision, float slowFall, float waterlevel, bool isPlayer);
+        ActorFrameData(Actor& actor, bool inert, bool waterCollision, float slowFall, float waterlevel, bool isPlayer,
+            bool preserveLandingMomentum);
         osg::Vec3f mPosition;
         osg::Vec3f mInertia;
+        EldenCombat::LandingMovement mLandingMovement;
+        std::uint64_t mLandingMovementGeneration = 0;
+        ActorPassThrough mActorPassThrough;
+        std::uint64_t mActorPassThroughGeneration = 0;
         const btCollisionObject* mStandingOn;
         bool mIsOnGround;
         bool mIsOnSlope;
@@ -92,11 +99,14 @@ namespace MWPhysics
         float mOldHeight;
         std::uint32_t mStuckFrames;
         const bool mFlying;
-        const bool mWasOnGround;
+        bool mWasOnGround;
         const bool mIsAquatic;
         const bool mWaterCollision;
         const bool mSkipCollisionDetection;
         const bool mIsPlayer;
+        const bool mPreserveLandingMomentum;
+        const bool mHasMovementIntent;
+        bool mCheckGroundRecovery = false;
     };
 
     struct ProjectileFrameData
@@ -169,6 +179,9 @@ namespace MWPhysics
 
         Actor* getActor(const MWWorld::Ptr& ptr);
         const Actor* getActor(const MWWorld::ConstPtr& ptr) const;
+
+        bool isActorPassingThroughPlayer(const MWWorld::ConstPtr& ptr) const;
+        void setActorMovementIntent(const MWWorld::Ptr& ptr, bool moving);
 
         const Object* getObject(const MWWorld::ConstPtr& ptr) const;
 
@@ -331,5 +344,6 @@ namespace MWPhysics
         std::size_t mSimulationsCounter = 0;
         std::array<std::vector<Simulation>, 2> mSimulations;
         std::vector<std::pair<MWWorld::Ptr, osg::Vec3f>> mActorsPositions;
+        float mGroundRecoveryTimer = 0.f;
     };
 }

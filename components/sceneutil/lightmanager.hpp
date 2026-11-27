@@ -363,6 +363,7 @@ namespace SceneUtil
         };
 
         std::unordered_map<osg::Camera*, ViewData> mCache;
+        osg::ref_ptr<osg::StateSet> mNoPointLightStateSet;
 
         const std::int32_t mGridSizeX;
         const std::int32_t mGridSizeY;

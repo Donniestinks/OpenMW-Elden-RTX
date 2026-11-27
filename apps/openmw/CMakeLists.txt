@@ -329,6 +329,7 @@ target_sources(
                 mwinput/bindingsmanager.hpp
                 mwinput/controllermanager.hpp
                 mwinput/controlswitch.hpp
+                mwinput/eldeninput.hpp
                 mwinput/gyromanager.hpp
                 mwinput/inputmanagerimp.hpp
                 mwinput/keyboardmanager.hpp
@@ -487,6 +488,7 @@ target_sources(
         mwmechanics/combat.cpp
         mwmechanics/creaturestats.cpp
         mwmechanics/difficultyscaling.cpp
+        mwmechanics/eldencombat.cpp
         mwmechanics/enchanting.cpp
         mwmechanics/levelledlist.cpp
         mwmechanics/magiceffects.cpp
@@ -550,6 +552,7 @@ target_sources(
                 mwmechanics/difficultyscaling.hpp
                 mwmechanics/disease.hpp
                 mwmechanics/drawstate.hpp
+                mwmechanics/eldencombat.hpp
                 mwmechanics/enchanting.hpp
                 mwmechanics/greetingstate.hpp
                 mwmechanics/inventory.hpp
@@ -557,10 +560,12 @@ target_sources(
                 mwmechanics/magiceffects.hpp
                 mwmechanics/mechanicsmanagerimp.hpp
                 mwmechanics/movement.hpp
+                mwmechanics/movementanimation.hpp
                 mwmechanics/movingtarget.hpp
                 mwmechanics/npcstats.hpp
                 mwmechanics/objects.hpp
                 mwmechanics/obstacle.hpp
+                mwmechanics/obstacledirection.hpp
                 mwmechanics/pathfinding.hpp
                 mwmechanics/pathgrid.hpp
                 mwmechanics/pickpocket.hpp
@@ -604,12 +609,14 @@ target_sources(
         FILE_SET HEADERS
             FILES
                 mwphysics/actor.hpp
+                mwphysics/actorpassthrough.hpp
                 mwphysics/actorconvexcallback.hpp
                 mwphysics/closestnotmerayresultcallback.hpp
                 mwphysics/collisiontype.hpp
                 mwphysics/constants.hpp
                 mwphysics/contacttestresultcallback.hpp
                 mwphysics/contacttestwrapper.h
+                mwphysics/groundrecovery.hpp
                 mwphysics/hasspherecollisioncallback.hpp
                 mwphysics/heightfield.hpp
                 mwphysics/movementsolver.hpp
@@ -638,6 +645,7 @@ target_sources(
         mwrender/createrenderer.cpp
         mwrender/creatureanimation.cpp
         mwrender/distortion.cpp
+        mwrender/eldenanimation.cpp
         mwrender/effectmanager.cpp
         mwrender/esm4npcanimation.cpp
         mwrender/fogmanager.cpp
@@ -728,6 +736,9 @@ target_sources(
                 mwrender/characterpreview.hpp
                 mwrender/creatureanimation.hpp
                 mwrender/distortion.hpp
+                mwrender/eldenanatomy.hpp
+                mwrender/eldenanimation.hpp
+                mwrender/eldengrip.hpp
                 mwrender/effectmanager.hpp
                 mwrender/esm4npcanimation.hpp
                 mwrender/fogmanager.hpp

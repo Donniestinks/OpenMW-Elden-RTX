@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <mutex>
 
 #include <osg/BlendFunc>
 #include <osg/Callback>
@@ -53,6 +54,9 @@
 #include <apps/openmw/mwworld/livecellref.hpp>
 #include <apps/openmw/mwworld/movementdirection.hpp>
 #include <components/debug/debuglog.hpp>
+#include <components/eldencombat/animations.hpp>
+#include <components/eldencombat/creatureposes.hpp>
+#include <components/eldencombat/timingdata.hpp>
 #include <components/esm3/loadcont.hpp>
 #include <components/esm3/loadcrea.hpp>
 #include <components/esm3/loadnpc.hpp>
@@ -82,18 +86,67 @@
 #include <components/sceneutil/visitor.hpp>
 #include <components/settings/values.hpp>
 #include <components/vfs/manager.hpp>
+#include "../mwworld/inventorystore.hpp"
+#include "../mwmechanics/creaturestats.hpp"
 #include <components/vfs/pathutil.hpp>
 #include <components/vfs/recursivedirectoryiterator.hpp> // IWYU pragma: keep: the range whole, which a call returns by value
 
 #include "actorutil.hpp"
 #include "animblendcontroller.hpp"
 #include "blendmask.hpp"
+#include "eldenanimation.hpp"
 #include "rotatecontroller.hpp"
 #include "util.hpp"
 #include "vismask.hpp"
 
 namespace
 {
+    std::shared_ptr<const EldenCombat::AnimationBank> getEldenAnimationBank(const VFS::Manager* vfs)
+    {
+        // The bank is immutable and shared by every actor. Cache failed loads as
+        // well: a missing optional asset must not emit a warning for each NPC.
+        static std::mutex mutex;
+        static std::map<const VFS::Manager*, std::shared_ptr<const EldenCombat::AnimationBank>> banks;
+        const std::lock_guard lock(mutex);
+        const auto [it, inserted] = banks.try_emplace(vfs);
+        if (!inserted)
+            return it->second;
+        EldenCombat::setRuntimeTimings({});
+        constexpr VFS::Path::NormalizedView timingsPath("animations/eldencombat/action_timings.bin");
+        try
+        {
+            if (const auto timings = vfs->find(timingsPath))
+            {
+                auto data = std::make_shared<EldenCombat::TimingData>(*timings);
+                EldenCombat::setRuntimeTimings(data);
+                Log(Debug::Info) << "Loaded " << data->size() << " Elden combat runtime action timings";
+            }
+        }
+        catch (const std::exception& error)
+        {
+            Log(Debug::Error) << "Cannot load Elden combat runtime timings: " << error.what()
+                << "; using built-in timing fallback";
+        }
+        constexpr VFS::Path::NormalizedView path("animations/eldencombat/player_anims.bin");
+        try
+        {
+            const auto stream = vfs->find(path);
+            if (!stream)
+            {
+                Log(Debug::Warning) << "Elden combat animations missing: " << path
+                    << ". Stage player_anims.bin with scripts/install_eldenring_animations.py; using native poses.";
+                return {};
+            }
+            it->second = std::make_shared<EldenCombat::AnimationBank>(*stream);
+            Log(Debug::Info) << "Loaded " << it->second->size() << " Elden combat animation clips";
+        }
+        catch (const std::exception& error)
+        {
+            Log(Debug::Error) << "Cannot load Elden combat animations: " << error.what() << "; using native poses";
+        }
+        return it->second;
+    }
+
     /// Removes all particle systems and related nodes in a subgraph.
     class RemoveParticlesVisitor : public osg::NodeVisitor
     {
@@ -1143,6 +1196,18 @@ namespace MWRender
 
         mActiveControllers.clear();
 
+        // Remove the previous imported pose and attachment overrides before native keyframes
+        // evaluate, including tracks that animate only translation or scale.
+        if (mEldenAnimation)
+            for (const auto& [node, callback] : mEldenAnimation->beforeNativeControllers())
+            {
+                // base_anim and replacement NIFs can have embedded controllers
+                // as well as the external KF tracks installed below.
+                callback->setNestedCallback(node->getUpdateCallback());
+                node->setUpdateCallback(callback.get());
+                mActiveControllers.emplace_back(node, callback);
+            }
+
         mAccumCtrl = nullptr;
 
         for (std::size_t blendMask = 0; blendMask < sNumBlendMasks; blendMask++)
@@ -1215,6 +1280,16 @@ namespace MWRender
         }
 
         addControllers();
+
+        // Native groups can change several times within one simulation update.
+        // Always put the sampled pose after those controllers, before skinning.
+        if (mEldenAnimation)
+            for (const auto& [node, callback] : mEldenAnimation->controllers())
+            {
+                node->addUpdateCallback(callback);
+                mActiveControllers.emplace_back(node, callback);
+            }
+        addPostPoseControllers();
     }
 
     void Animation::adjustSpeedMult(const std::string& groupname, float speedmult)
@@ -1435,34 +1510,45 @@ namespace MWRender
         updateEffects();
 
         const float epsilon = 0.001f;
+        // A sheathed third-person pose may keep its world heading while the
+        // camera orbits. Rotate its root, torso and head in the same frame,
+        // without changing the native yaw state used by movement/head tracking.
+        // Without a root controller, retain native posing instead of rotating
+        // only the torso and leaving the legs behind.
+        const bool overrideYaw = mEldenNativeYaw.has_value() && mRootController;
+        const float legsYaw = overrideYaw ? *mEldenNativeYaw : mLegsYawRadians;
+        const float upperBodyYaw = overrideYaw ? *mEldenNativeYaw : mUpperBodyYawRadians;
+        const float headYaw = overrideYaw ? *mEldenNativeYaw : mHeadYawRadians;
         float yawOffset = 0;
         if (mRootController)
         {
-            bool enable = std::abs(mLegsYawRadians) > epsilon || std::abs(mBodyPitchRadians) > epsilon;
+            bool enable = std::abs(legsYaw) > epsilon || std::abs(mBodyPitchRadians) > epsilon;
             mRootController->setEnabled(enable);
             if (enable)
             {
-                osg::Quat legYaw = osg::Quat(mLegsYawRadians, osg::Vec3f(0, 0, 1));
+                osg::Quat legYaw = osg::Quat(legsYaw, osg::Vec3f(0, 0, 1));
                 mRootController->setRotate(legYaw * osg::Quat(mBodyPitchRadians, osg::Vec3f(1, 0, 0)));
-                yawOffset = mLegsYawRadians;
-                // When yawing the root, also update the accumulated movement.
-                movement = legYaw * movement;
+                yawOffset = legsYaw;
             }
+            // Orbit compensation is visual only. Keep native root displacement
+            // in the original leg frame, including when the visible yaw is zero.
+            if (std::abs(mLegsYawRadians) > epsilon || std::abs(mBodyPitchRadians) > epsilon)
+                movement = osg::Quat(mLegsYawRadians, osg::Vec3f(0, 0, 1)) * movement;
         }
         if (mSpineController)
         {
-            float yaw = mUpperBodyYawRadians - yawOffset;
+            float yaw = upperBodyYaw - yawOffset;
             bool enable = std::abs(yaw) > epsilon;
             mSpineController->setEnabled(enable);
             if (enable)
             {
                 mSpineController->setRotate(osg::Quat(yaw, osg::Vec3f(0, 0, 1)));
-                yawOffset = mUpperBodyYawRadians;
+                yawOffset = upperBodyYaw;
             }
         }
         if (mHeadController)
         {
-            float yaw = mHeadYawRadians - yawOffset;
+            float yaw = headYaw - yawOffset;
             bool enable = (std::abs(mHeadPitchRadians) > epsilon || std::abs(yaw) > epsilon);
             mHeadController->setEnabled(enable);
             if (enable)
@@ -1573,6 +1659,9 @@ namespace MWRender
 
     void Animation::setObjectRoot(const std::string& model, bool forceskeleton, bool baseonly, bool isCreature)
     {
+        mEldenAnimation.reset();
+        mEldenBowAnimation = false;
+        mEldenAnimationBank.reset();
         osg::ref_ptr<osg::StateSet> previousStateset;
         if (mObjectRoot)
         {
@@ -1682,6 +1771,114 @@ namespace MWRender
         mObjectRoot->addCullCallback(mLightListCallback);
         if (mTransparencyUpdater)
             mObjectRoot->addCullCallback(mTransparencyUpdater);
+
+        // Capture the model's bind transforms before any native keyframes run.
+        // Bipedal creatures can share the NPC rig (skeletons, dremora, saints,
+        // etc.). Require a complete humanoid body for them; the NPC adapter
+        // also supports the deliberately incomplete first-person skeleton.
+        // Both Tribunal Almalexia records omit the Bipedal flag despite using
+        // complete humanoid NIF rigs. Let their actual bones determine support;
+        // the mechanics adapter retains native poses outside combat. The exact
+        // upright ash-creature/Dagoth/draugr mesh families use the same complete
+        // humanoid skeleton contract, despite also lacking that gameplay flag.
+        const ESM::RefId actorId = mPtr.getCellRef().getRefId();
+        const bool almalexia = actorId == "almalexia" || actorId == "almalexia_warrior";
+        const bool hircineGuile = isCreature && actorId.is<ESM::StringRefId>()
+            && EldenCombat::hircineGuileModel(actorId.getRefIdString(), model);
+        const bool humanoid = mPtr.getClass().isNpc()
+            || (isCreature && (mPtr.getClass().isBipedal(mPtr) || almalexia || hircineGuile
+                || EldenCombat::humanoidCreatureModel(model)));
+        if (Settings::game().mEldenRingCombat && humanoid && !mRequiresBoneMap)
+        {
+            mEldenAnimationBank = getEldenAnimationBank(mResourceSystem->getVFS());
+            if (mEldenAnimationBank)
+            {
+                mEldenAnimation = std::make_unique<EldenAnimation>(
+                    getNodeMap(), *mObjectRoot, mEldenAnimationBank, isCreature, hircineGuile);
+                if (!mEldenAnimation->valid())
+                    mEldenAnimation.reset();
+            }
+            if (hircineGuile)
+                Log(Debug::Info) << "Elden Ring Guile: "
+                    << (hasEldenEmbeddedSpear() ? "imported Short Spear animations enabled for "
+                                               : "native fallback (rig or animation bank unavailable) for ")
+                    << model;
+        }
+    }
+
+    bool Animation::hasEldenEmbeddedSpear() const
+    {
+        return mEldenAnimation && mEldenAnimation->hasEmbeddedSpear();
+    }
+
+    bool Animation::playEldenAnimation(std::string_view clip, float frame, bool loop, float duration, float yaw,
+        std::string_view leftArm, std::string_view rightArm, std::string_view grip, bool upperBodyOnly, bool bow, float bowDraw,
+        std::string_view gripChange, float gripChangeFrame)
+    {
+        if (mEldenAnimation)
+        {
+            ESM::RefId weaponType;
+            bool leftHanded = false;
+            bool offhandWeapon = false;
+            bool offhandSpear = false;
+            // Embedded creature weapons have a grip pose but no inventory.
+            // Their attachment alignment is owned by the retargeter itself.
+            if (!grip.empty() && mPtr.getClass().hasInventoryStore(mPtr))
+            {
+                const auto& input = mPtr.getClass().getCreatureStats(mPtr).getEldenCombatInput();
+                leftHanded = input.mTwoHanded && input.mTwoHandedLeft;
+                const auto& inventory = mPtr.getClass().getInventoryStore(mPtr);
+                const auto left = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+                offhandWeapon = !input.mTwoHanded && left != inventory.end()
+                    && left->getType() == ESM::Weapon::sRecordId
+                    && MWMechanics::getWeaponType(left->get<ESM::Weapon>()->mBase->mData.mType)->mWeaponClass
+                        == ESM::WeaponType::Melee;
+                offhandSpear = offhandWeapon
+                    && left->get<ESM::Weapon>()->mBase->mData.mType == ESM::WeaponType::SpearTwoWide;
+                if (leftHanded)
+                {
+                    if (left != inventory.end() && left->getType() == ESM::Weapon::sRecordId)
+                        weaponType = left->get<ESM::Weapon>()->mBase->mData.mType;
+                }
+                else
+                {
+                    // Inventory previews show equipment even while the world
+                    // actor is sheathed. Read the selected slot directly.
+                    const auto right = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+                    if (right != inventory.end() && right->getType() == ESM::Weapon::sRecordId)
+                        weaponType = right->get<ESM::Weapon>()->mBase->mData.mType;
+                }
+            }
+            if (mEldenAnimation->play(clip, frame, loop, duration, yaw, leftArm, rightArm, grip,
+                    weaponType == ESM::WeaponType::SpearTwoWide, weaponType == ESM::WeaponType::LongBladeTwoHand,
+                    upperBodyOnly, bow,
+                    (mPtr.getRefData().getPosition().rot[0] + getBodyPitchRadians()) * getPitchFactor(), bowDraw,
+                    leftHanded, offhandWeapon, offhandSpear,
+                    weaponType == ESM::WeaponType::ShortBladeOneHand
+                        || weaponType == ESM::WeaponType::LongBladeOneHand
+                        || weaponType == ESM::WeaponType::LongBladeTwoHand, gripChange, gripChangeFrame))
+            {
+                mEldenBowAnimation = bow;
+                return true;
+            }
+        }
+        clearEldenAnimation();
+        return false;
+    }
+
+    void Animation::clearEldenAnimation()
+    {
+        mEldenBowAnimation = false;
+        if (mEldenAnimation)
+            mEldenAnimation->clear();
+    }
+
+    float Animation::getEldenAnimationLength(std::string_view clip) const
+    {
+        if (mEldenAnimation && mEldenAnimationBank)
+            if (const auto* animation = mEldenAnimationBank->find(clip))
+                return static_cast<float>(animation->mFrames - 1);
+        return 0.f;
     }
 
     osg::Group* Animation::getObjectRoot()

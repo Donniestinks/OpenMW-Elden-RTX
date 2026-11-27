@@ -33,7 +33,11 @@
 #include <components/files/conversion.hpp>
 #include <components/sdlutil/events.hpp>
 #include <components/sdlutil/sdlmappings.hpp>
+#include <components/settings/values.hpp>
 
+#include "../mwbase/statemanager.hpp"
+#include "../mwbase/world.hpp"
+#include "../mwmechanics/eldencombat.hpp"
 #include "actions.hpp"
 
 namespace MWInput
@@ -200,6 +204,9 @@ namespace MWInput
         mListener = std::make_unique<BindingsListener>(mInputBinder.get(), this);
         mInputBinder->setDetectingBindingListener(mListener.get());
 
+        for (int i = 0; i < A_Last; ++i)
+            mLoadedControls[i] = mInputBinder->getChannel(i)->getControlsCount() != 0;
+
         loadKeyDefaults();
         loadControllerDefaults();
 
@@ -223,6 +230,7 @@ namespace MWInput
     {
         // update values of channels (as a result of pressed keys)
         mInputBinder->update(dt);
+        mCapturedActions = {};
     }
 
     bool BindingsManager::isLeftOrRightButton(std::int32_t action, bool joystick) const
@@ -242,7 +250,8 @@ namespace MWInput
     {
         std::int32_t playerChannels[] = { A_AutoMove, A_AlwaysRun, A_ToggleWeapon, A_ToggleSpell, A_Rest, A_QuickKey1,
             A_QuickKey2, A_QuickKey3, A_QuickKey4, A_QuickKey5, A_QuickKey6, A_QuickKey7, A_QuickKey8, A_QuickKey9,
-            A_QuickKey10, A_Use, A_Journal };
+            A_QuickKey10, A_Use, A_Journal, A_HeavyAttack, A_Dodge, A_Block, A_LockOn, A_CriticalAttack,
+            A_TwoHand, A_CycleOffhand, A_HeavyModifier, A_TwoHandLeft };
 
         for (std::int32_t pc : playerChannels)
         {
@@ -257,12 +266,26 @@ namespace MWInput
 
     float BindingsManager::getActionValue(std::int32_t id) const
     {
+        // Lua's native attack controls must see the same light button as the
+        // combat controller, so a heavy/grip chord cannot also start a light hit.
+        if ((id == A_Use || id >= A_HeavyAttack) && id < A_Last && eldenInputEnabled())
+            return mEldenInput.held(id) ? 1.f : 0.f;
         return mInputBinder->getChannel(id)->getValue();
     }
 
     bool BindingsManager::actionIsActive(std::int32_t id) const
     {
         return getActionValue(id) == 1.0f;
+    }
+
+    EldenCombat::Button BindingsManager::consumeActionButton(int id)
+    {
+        return mEldenInput.consume(id);
+    }
+
+    void BindingsManager::clearActionButtons()
+    {
+        mEldenInput.clear();
     }
 
     void BindingsManager::loadKeyDefaults(bool force)
@@ -311,10 +334,41 @@ namespace MWInput
         defaultKeyBindings[A_QuickSave] = SDL_SCANCODE_F5;
         defaultKeyBindings[A_QuickLoad] = SDL_SCANCODE_F9;
         defaultKeyBindings[A_TogglePostProcessorHUD] = SDL_SCANCODE_F2;
+        defaultKeyBindings[A_HeavyAttack] = SDL_SCANCODE_G;
+        defaultKeyBindings[A_Dodge] = SDL_SCANCODE_V;
+        defaultKeyBindings[A_Block] = SDL_SCANCODE_C;
+        defaultKeyBindings[A_CriticalAttack] = SDL_SCANCODE_B;
+        defaultKeyBindings[A_TwoHand] = SDL_SCANCODE_H;
+        defaultKeyBindings[A_CycleOffhand] = SDL_SCANCODE_N;
+
+        if (Settings::game().mEldenRingCombat)
+        {
+            defaultKeyBindings[A_Activate] = SDL_SCANCODE_E;
+            defaultKeyBindings[A_Dodge] = SDL_SCANCODE_SPACE;
+            defaultKeyBindings[A_Jump] = SDL_SCANCODE_F;
+            defaultKeyBindings[A_Sneak] = SDL_SCANCODE_X;
+            defaultKeyBindings[A_Run] = SDL_SCANCODE_LALT;
+            defaultKeyBindings[A_HeavyModifier] = SDL_SCANCODE_LSHIFT;
+            defaultKeyBindings[A_LockOn] = SDL_SCANCODE_Q;
+            defaultKeyBindings[A_CycleWeaponRight] = SDL_SCANCODE_RIGHT;
+            defaultKeyBindings[A_CycleOffhand] = SDL_SCANCODE_LEFT;
+            defaultKeyBindings[A_Inventory] = SDL_SCANCODE_TAB;
+            defaultKeyBindings[A_TogglePOV] = SDL_SCANCODE_V;
+            defaultKeyBindings[A_ToggleWeapon] = SDL_SCANCODE_R;
+            defaultKeyBindings[A_ToggleSpell] = SDL_SCANCODE_C;
+            defaultKeyBindings[A_AutoMove] = SDL_SCANCODE_Z;
+            defaultKeyBindings.erase(A_Block);
+        }
 
         std::map<std::int32_t, std::int32_t> defaultMouseButtonBindings;
         defaultMouseButtonBindings[A_Inventory] = SDL_BUTTON_RIGHT;
         defaultMouseButtonBindings[A_Use] = SDL_BUTTON_LEFT;
+        defaultMouseButtonBindings[A_LockOn] = SDL_BUTTON_MIDDLE;
+        if (Settings::game().mEldenRingCombat)
+        {
+            defaultMouseButtonBindings.erase(A_Inventory);
+            defaultMouseButtonBindings[A_Block] = SDL_BUTTON_RIGHT;
+        }
 
         std::map<std::int32_t, ICS::InputControlSystem::MouseWheelClick> defaultMouseWheelBindings;
         defaultMouseWheelBindings[A_ZoomIn] = ICS::InputControlSystem::MouseWheelClick::UP;
@@ -335,11 +389,7 @@ namespace MWInput
                 control = mInputBinder->getChannel(i)->getAttachedControls().front().control;
             }
 
-            if (!controlExists || force
-                || (mInputBinder->getKeyBinding(control, ICS::Control::INCREASE) == SDL_SCANCODE_UNKNOWN
-                    && mInputBinder->getMouseButtonBinding(control, ICS::Control::INCREASE) == ICS_MAX_DEVICE_BUTTONS
-                    && mInputBinder->getMouseWheelBinding(control, ICS::Control::INCREASE)
-                        == ICS::InputControlSystem::MouseWheelClick::UNASSIGNED))
+            if (force || !mLoadedControls[i])
             {
                 clearAllKeyBindings(mInputBinder.get(), control);
 
@@ -348,7 +398,7 @@ namespace MWInput
                     control->setInitialValue(0.0f);
                     mInputBinder->addKeyBinding(control, defaultKeyBindings[i], ICS::Control::INCREASE);
                 }
-                else if (defaultMouseButtonBindings.contains(i)
+                if (defaultMouseButtonBindings.contains(i)
                     && (force
                         || !mInputBinder->isMouseButtonBound(
                             static_cast<std::uint32_t>(defaultMouseButtonBindings[i]))))
@@ -398,6 +448,13 @@ namespace MWInput
         defaultButtonBindings[A_Inventory] = SDL_GAMEPAD_BUTTON_EAST;
         defaultButtonBindings[A_GameMenu] = SDL_GAMEPAD_BUTTON_START;
         defaultButtonBindings[A_QuickSave] = SDL_GAMEPAD_BUTTON_GUIDE;
+        // These slots are free in the existing Morrowind controller layout.
+        // All combat actions remain configurable in the Controls menu.
+        defaultButtonBindings[A_HeavyAttack] = SDL_GAMEPAD_BUTTON_DPAD_RIGHT;
+        defaultButtonBindings[A_Dodge] = SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+        defaultButtonBindings[A_Block] = SDL_GAMEPAD_BUTTON_DPAD_LEFT;
+        defaultButtonBindings[A_LockOn] = SDL_GAMEPAD_BUTTON_BACK;
+        defaultButtonBindings[A_CriticalAttack] = SDL_GAMEPAD_BUTTON_DPAD_UP;
 
         std::map<std::int32_t, std::int32_t> defaultAxisBindings;
         defaultAxisBindings[A_MoveForwardBackward] = SDL_GAMEPAD_AXIS_LEFTY;
@@ -406,6 +463,28 @@ namespace MWInput
         defaultAxisBindings[A_LookLeftRight] = SDL_GAMEPAD_AXIS_RIGHTX;
         defaultAxisBindings[A_Use] = SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
         defaultAxisBindings[A_Jump] = SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+
+        if (Settings::game().mEldenRingCombat)
+        {
+            defaultButtonBindings[A_Activate] = SDL_GAMEPAD_BUTTON_NORTH;
+            defaultButtonBindings[A_Use] = SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+            defaultButtonBindings[A_Block] = SDL_GAMEPAD_BUTTON_LEFT_SHOULDER;
+            defaultButtonBindings[A_Dodge] = SDL_GAMEPAD_BUTTON_EAST;
+            defaultButtonBindings[A_Jump] = SDL_GAMEPAD_BUTTON_SOUTH;
+            defaultButtonBindings[A_LockOn] = SDL_GAMEPAD_BUTTON_RIGHT_STICK;
+            defaultButtonBindings[A_CycleWeaponRight] = SDL_GAMEPAD_BUTTON_DPAD_RIGHT;
+            defaultButtonBindings[A_CycleOffhand] = SDL_GAMEPAD_BUTTON_DPAD_LEFT;
+            defaultButtonBindings[A_Inventory] = SDL_GAMEPAD_BUTTON_BACK;
+            defaultButtonBindings[A_ToggleSpell] = SDL_GAMEPAD_BUTTON_DPAD_UP;
+            defaultButtonBindings[A_Journal] = SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+            defaultButtonBindings.erase(A_Rest);
+            defaultButtonBindings.erase(A_TogglePOV);
+            defaultButtonBindings.erase(A_HeavyAttack);
+            defaultButtonBindings.erase(A_CriticalAttack);
+            defaultAxisBindings.erase(A_Use);
+            defaultAxisBindings.erase(A_Jump);
+            defaultAxisBindings[A_HeavyAttack] = SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        }
 
         for (std::int32_t i = 0; i < A_Last; i++)
         {
@@ -427,11 +506,7 @@ namespace MWInput
                 control = mInputBinder->getChannel(i)->getAttachedControls().front().control;
             }
 
-            if (!controlExists || force
-                || (mInputBinder->getJoystickAxisBinding(control, sFakeDeviceId, ICS::Control::INCREASE)
-                        == ICS::InputControlSystem::UNASSIGNED
-                    && mInputBinder->getJoystickButtonBinding(control, sFakeDeviceId, ICS::Control::INCREASE)
-                        == ICS_MAX_DEVICE_BUTTONS))
+            if (force || !mLoadedControls[i])
             {
                 clearAllControllerBindings(mInputBinder.get(), control);
 
@@ -471,9 +546,9 @@ namespace MWInput
             case A_ToggleHUD:
                 return "#{OMWEngine:ToggleHUD}";
             case A_Use:
-                return "#{sUse}";
+                return Settings::game().mEldenRingCombat ? "#{OMWEngine:EldenAttack}" : "#{sUse}";
             case A_Activate:
-                return "#{sActivate}";
+                return Settings::game().mEldenRingCombat ? "#{OMWEngine:EldenInteract}" : "#{sActivate}";
             case A_MoveBackward:
                 return "#{sBack}";
             case A_MoveForward:
@@ -497,7 +572,7 @@ namespace MWInput
             case A_Console:
                 return "#{OMWEngine:ConsoleWindow}";
             case A_Run:
-                return "#{sRun}";
+                return Settings::game().mEldenRingCombat ? "#{OMWEngine:EldenWalk}" : "#{sRun}";
             case A_Sneak:
                 return "#{sCrouch_Sneak}";
             case A_AutoMove:
@@ -542,6 +617,24 @@ namespace MWInput
                 return "#{sQuickLoadCmd}";
             case A_TogglePostProcessorHUD:
                 return "#{OMWEngine:TogglePostProcessorHUD}";
+            case A_HeavyAttack:
+                return "#{OMWEngine:EldenHeavyAttack}";
+            case A_Dodge:
+                return "#{OMWEngine:EldenDodge}";
+            case A_Block:
+                return "#{OMWEngine:EldenGuard}";
+            case A_LockOn:
+                return "#{OMWEngine:EldenLockOn}";
+            case A_CriticalAttack:
+                return "#{OMWEngine:EldenCritical}";
+            case A_TwoHand:
+                return "#{OMWEngine:EldenRightGrip}";
+            case A_TwoHandLeft:
+                return "#{OMWEngine:EldenLeftGrip}";
+            case A_HeavyModifier:
+                return "#{OMWEngine:EldenHeavyModifier}";
+            case A_CycleOffhand:
+                return "#{OMWEngine:EldenCycleOffhand}";
             default:
                 return {}; // not configurable
         }
@@ -559,7 +652,12 @@ namespace MWInput
         std::uint32_t mouse = mInputBinder->getMouseButtonBinding(c, ICS::Control::INCREASE);
         ICS::InputControlSystem::MouseWheelClick wheel = mInputBinder->getMouseWheelBinding(c, ICS::Control::INCREASE);
         if (key != SDL_SCANCODE_UNKNOWN)
-            return MyGUI::TextIterator::toTagsString(mInputBinder->scancodeToString(key));
+        {
+            std::string name = MyGUI::TextIterator::toTagsString(mInputBinder->scancodeToString(key));
+            if (mouse != ICS_MAX_DEVICE_BUTTONS)
+                name += " / #{sMouse} " + std::to_string(mouse);
+            return name;
+        }
         else if (mouse != ICS_MAX_DEVICE_BUTTONS)
             return "#{sMouse} " + std::to_string(mouse);
         else if (wheel != ICS::InputControlSystem::MouseWheelClick::UNASSIGNED)
@@ -607,7 +705,8 @@ namespace MWInput
             A_ToggleWeapon, A_ToggleSpell, A_CycleSpellLeft, A_CycleSpellRight, A_CycleWeaponLeft, A_CycleWeaponRight,
             A_AutoMove, A_Jump, A_Inventory, A_Journal, A_Rest, A_Console, A_QuickSave, A_QuickLoad, A_ToggleHUD,
             A_Screenshot, A_QuickKeysMenu, A_QuickKey1, A_QuickKey2, A_QuickKey3, A_QuickKey4, A_QuickKey5, A_QuickKey6,
-            A_QuickKey7, A_QuickKey8, A_QuickKey9, A_QuickKey10, A_TogglePostProcessorHUD };
+            A_QuickKey7, A_QuickKey8, A_QuickKey9, A_QuickKey10, A_TogglePostProcessorHUD, A_HeavyAttack, A_Dodge,
+            A_Block, A_LockOn, A_CriticalAttack, A_TwoHand, A_CycleOffhand, A_HeavyModifier, A_TwoHandLeft };
 
         return actions;
     }
@@ -618,7 +717,8 @@ namespace MWInput
             A_AutoMove, A_Jump, A_Inventory, A_Journal, A_Rest, A_QuickSave, A_QuickLoad, A_ToggleHUD, A_Screenshot,
             A_QuickKeysMenu, A_QuickKey1, A_QuickKey2, A_QuickKey3, A_QuickKey4, A_QuickKey5, A_QuickKey6, A_QuickKey7,
             A_QuickKey8, A_QuickKey9, A_QuickKey10, A_CycleSpellLeft, A_CycleSpellRight, A_CycleWeaponLeft,
-            A_CycleWeaponRight };
+            A_CycleWeaponRight, A_HeavyAttack, A_Dodge, A_Block, A_LockOn, A_CriticalAttack, A_TwoHand,
+            A_CycleOffhand, A_HeavyModifier, A_TwoHandLeft };
 
         return actions;
     }
@@ -637,13 +737,51 @@ namespace MWInput
         return mInputBinder->detectingBindingState();
     }
 
+    bool BindingsManager::eldenInputEnabled() const
+    {
+        const auto& environment = MWBase::Environment::get();
+        if (!Settings::game().mEldenRingCombat
+            || environment.getStateManager()->getState() != MWBase::StateManager::State_Running)
+            return false;
+        const auto manager = environment.getInputManager();
+        return !manager->controlsDisabled() && manager->getControlSwitch("playercontrols")
+            && !environment.getWindowManager()->isGuiMode()
+            && manager->getCursorMode() == MWBase::CursorMode::Locked;
+    }
+
+    bool BindingsManager::captureEldenAction(int action, bool down, EldenInput::Source source)
+    {
+        if (isDetectingBindingState() || !eldenInputEnabled())
+            return false;
+        const auto& environment = MWBase::Environment::get();
+        const auto player = environment.getWorld()->getPlayerPtr();
+        const bool melee = MWMechanics::useEldenMelee(player)
+            && environment.getInputManager()->getControlSwitch("playerfighting");
+        const bool wasHeld = mEldenInput.sourceHeld(action);
+        mCapturedActions.at(action) = true;
+        mEldenInput.set(action, down, melee, source);
+        if (down && !wasHeld && action != A_Activate)
+            environment.getInputManager()->executeAction(action);
+        return true;
+    }
+
     void BindingsManager::mousePressed(const SDL_MouseButtonEvent& arg, Uint8 deviceID)
     {
+        if (!isDetectingBindingState())
+            for (int action = 0; action < A_Last; ++action)
+                if (mInputBinder->getMouseButtonBinding(mInputBinder->getControl(action), ICS::Control::INCREASE)
+                    == deviceID)
+                    captureEldenAction(action, true, EldenInput::Source::Mouse);
         mInputBinder->mousePressed(arg, deviceID);
     }
 
     void BindingsManager::mouseReleased(const SDL_MouseButtonEvent& arg, Uint8 deviceID)
     {
+        if (!isDetectingBindingState())
+            for (int action = 0; action < A_Last; ++action)
+                if (mInputBinder->getMouseButtonBinding(mInputBinder->getControl(action), ICS::Control::INCREASE)
+                    == deviceID)
+                    captureEldenAction(action, false, EldenInput::Source::Mouse);
         mInputBinder->mouseReleased(arg, deviceID);
     }
 
@@ -654,16 +792,48 @@ namespace MWInput
 
     void BindingsManager::mouseWheelMoved(const SDL_MouseWheelEvent& arg)
     {
+        if (!isDetectingBindingState())
+        {
+            using Click = ICS::InputControlSystem::MouseWheelClick;
+            // Use the same vertical precedence and flipped direction as ICS.
+            const int value = arg.y != 0 ? arg.y : arg.x;
+            const bool positive = (value > 0) != (arg.direction == SDL_MOUSEWHEEL_FLIPPED);
+            const Click click = value == 0 ? Click::UNASSIGNED
+                : arg.y != 0 ? (positive ? Click::UP : Click::DOWN)
+                             : (positive ? Click::RIGHT : Click::LEFT);
+            if (click != Click::UNASSIGNED)
+                for (int action = 0; action < A_Last; ++action)
+                    if (mInputBinder->getMouseWheelBinding(mInputBinder->getControl(action), ICS::Control::INCREASE)
+                        == click)
+                    {
+                        captureEldenAction(action, true, EldenInput::Source::MouseWheel);
+                        captureEldenAction(action, false, EldenInput::Source::MouseWheel);
+                    }
+        }
         mInputBinder->mouseWheelMoved(arg);
     }
 
     void BindingsManager::keyPressed(const SDL_KeyboardEvent& arg)
     {
+        if (!isDetectingBindingState())
+            for (int action = 0; action < A_Last; ++action)
+            {
+                const SDL_Scancode key = getKeyBinding(action);
+                if (key == arg.scancode)
+                    captureEldenAction(action, true, EldenInput::Source::Keyboard);
+            }
         mInputBinder->keyPressed(arg);
     }
 
     void BindingsManager::keyReleased(const SDL_KeyboardEvent& arg)
     {
+        if (!isDetectingBindingState())
+            for (int action = 0; action < A_Last; ++action)
+            {
+                const SDL_Scancode key = getKeyBinding(action);
+                if (key == arg.scancode)
+                    captureEldenAction(action, false, EldenInput::Source::Keyboard);
+            }
         mInputBinder->keyReleased(arg);
     }
 
@@ -674,16 +844,28 @@ namespace MWInput
 
     void BindingsManager::controllerRemoved(const SDL_GamepadDeviceEvent& arg)
     {
+        mEldenInput.release(EldenInput::Source::ControllerButton);
+        mEldenInput.release(EldenInput::Source::ControllerAxis);
         mInputBinder->controllerRemoved(arg);
     }
 
     void BindingsManager::controllerButtonPressed(std::int32_t deviceID, const SDL_GamepadButtonEvent& arg)
     {
+        if (!isDetectingBindingState())
+            for (int action = 0; action < A_Last; ++action)
+                if (mInputBinder->getJoystickButtonBinding(
+                        mInputBinder->getControl(action), deviceID, ICS::Control::INCREASE) == arg.button)
+                    captureEldenAction(action, true, EldenInput::Source::ControllerButton);
         mInputBinder->buttonPressed(deviceID, arg);
     }
 
     void BindingsManager::controllerButtonReleased(std::int32_t deviceID, const SDL_GamepadButtonEvent& arg)
     {
+        if (!isDetectingBindingState())
+            for (int action = 0; action < A_Last; ++action)
+                if (mInputBinder->getJoystickButtonBinding(
+                        mInputBinder->getControl(action), deviceID, ICS::Control::INCREASE) == arg.button)
+                    captureEldenAction(action, false, EldenInput::Source::ControllerButton);
         mInputBinder->buttonReleased(deviceID, arg);
     }
 
@@ -693,7 +875,21 @@ namespace MWInput
         // What the controls hold, which an axis a binding is detected from does not move.
         if (!isDetectingBindingState())
             mHeardAxes[arg.axis] = arg.value;
+        std::vector<int> captured;
+        if (!isDetectingBindingState() && eldenInputEnabled())
+            for (int action = 0; action < A_Last; ++action)
+                if (action != A_MoveForwardBackward && action != A_MoveLeftRight
+                    && action != A_LookUpDown && action != A_LookLeftRight
+                    && mInputBinder->getJoystickAxisBinding(
+                           mInputBinder->getControl(action), deviceID, ICS::Control::INCREASE) == arg.axis)
+                {
+                    mCapturedActions.at(action) = true;
+                    captured.push_back(action);
+                }
         mInputBinder->axisMoved(deviceID, arg);
+        for (int action : captured)
+            captureEldenAction(action, mInputBinder->getChannel(action)->getValue() > 0.6f,
+                EldenInput::Source::ControllerAxis);
     }
 
     void BindingsManager::catchUpControllerAxes(std::span<const Sint16, SDL_GAMEPAD_AXIS_COUNT> standing)
@@ -735,7 +931,11 @@ namespace MWInput
         if (mDragDrop && action != A_GameMenu && action != A_Inventory)
             return;
 
-        if (manager->joystickLastUsed() && manager->getControlSwitch("playercontrols"))
+        if (mCapturedActions.at(action))
+            return;
+
+        if (!Settings::game().mEldenRingCombat && manager->joystickLastUsed()
+            && manager->getControlSwitch("playercontrols"))
         {
             if (action == A_Use && actionIsActive(A_ToggleWeapon))
                 action = A_CycleWeaponRight;

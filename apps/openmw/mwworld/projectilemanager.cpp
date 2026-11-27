@@ -52,6 +52,7 @@
 #include "inventorystore.hpp"
 #include "manualref.hpp"
 #include "worldmodel.hpp"
+#include "../mwmechanics/eldencombat.hpp"
 
 namespace
 {
@@ -648,6 +649,14 @@ namespace MWWorld
             const Ptr target = !active ? projectile->getTarget() : Ptr();
 
             assert(target != caster);
+
+            if (MWMechanics::dodgeEldenMagicProjectile(target))
+            {
+                // Consume the bolt before Lua applies direct and area effects;
+                // removing only the target would still let its explosion hit the dodger.
+                magicBoltState.mToDelete = true;
+                continue;
+            }
 
             auto hitPos = !active ? Misc::Convert::makeOsgVec3f(projectile->getHitPosition()) : pos;
             auto hitNormal = Misc::Convert::makeOsgVec3f(projectile->getHitNormal());

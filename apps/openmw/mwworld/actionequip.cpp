@@ -5,9 +5,12 @@
 #include <apps/openmw/mwbase/environment.hpp>
 #include <apps/openmw/mwbase/windowmanager.hpp>
 #include <apps/openmw/mwmechanics/actorutil.hpp>
+#include "../mwmechanics/weapontype.hpp"
 
 #include "class.hpp"
 #include "inventorystore.hpp"
+
+#include <components/esm3/loadweap.hpp>
 
 namespace MWWorld
 {
@@ -48,6 +51,7 @@ namespace MWWorld
 
         // slots that this item can be equipped in
         std::pair<std::vector<std::int32_t>, bool> slots = getTarget().getClass().getEquipmentSlots(getTarget());
+        const bool eldenWeapon = object.getType() == ESM::Weapon::sRecordId && slots.first.size() > 1;
         if (slots.first.empty())
             return;
 
@@ -63,6 +67,27 @@ namespace MWWorld
 
         if (it == invStore.end())
             throw std::runtime_error("ActionEquip can't find item " + object.getCellRef().getRefId().toDebugString());
+
+        if (eldenWeapon)
+        {
+            const auto right = invStore.getSlot(InventoryStore::Slot_CarriedRight);
+            const auto left = invStore.getSlot(InventoryStore::Slot_CarriedLeft);
+            const bool inventoryUse = actor == MWMechanics::getPlayer() && !mForce
+                && MWBase::Environment::get().getWindowManager()->isGuiMode();
+            if (it == right || (inventoryUse && it == left))
+                return;
+
+            // Ordinary inventory equipping fills the right hand first, then the
+            // left. Further selections replace the left armament, preserving the
+            // chosen primary. Hotkeys, scripts and AI still select the primary.
+            const bool rightMelee = right != invStore.end() && right->getType() == ESM::Weapon::sRecordId
+                && MWMechanics::getWeaponType(right->get<ESM::Weapon>()->mBase->mData.mType)->mWeaponClass
+                    == ESM::WeaponType::Melee;
+            const int slot = inventoryUse && rightMelee ? InventoryStore::Slot_CarriedLeft
+                                                       : InventoryStore::Slot_CarriedRight;
+            invStore.equip(slot, it);
+            return;
+        }
 
         // equip the item in the first free slot
         auto slot = slots.first.begin();

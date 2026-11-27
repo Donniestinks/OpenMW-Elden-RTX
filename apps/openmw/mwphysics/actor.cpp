@@ -17,6 +17,10 @@
 
 namespace MWPhysics
 {
+    namespace
+    {
+        std::atomic<std::uint64_t> sNextCollisionId{ 1 };
+    }
 
     Actor::Actor(const MWWorld::Ptr& ptr, const Resource::BulletShape& shape, PhysicsTaskScheduler* scheduler,
         bool canWaterWalk, DetourNavigator::CollisionShapeType collisionShapeType)
@@ -29,6 +33,7 @@ namespace MWPhysics
         , mStuckFrames(0)
         , mLastStuckPosition{ 0, 0, 0 }
         , mForce(0.f, 0.f, 0.f)
+        , mCollisionId(sNextCollisionId.fetch_add(1, std::memory_order_relaxed))
         , mOnGround(ptr.getClass().getCreatureStats(ptr).getFallHeight() == 0)
         , mOnSlope(false)
         , mInternalCollisionMode(true)
@@ -122,6 +127,8 @@ namespace MWPhysics
     void Actor::enableCollisionMode(bool collision)
     {
         mInternalCollisionMode = collision;
+        if (!collision)
+            clearActorPassThrough();
     }
 
     void Actor::enableCollisionBody(bool collision)
@@ -129,6 +136,8 @@ namespace MWPhysics
         if (mExternalCollisionMode != collision)
         {
             mExternalCollisionMode = collision;
+            if (!collision)
+                setPassThroughPlayerId(0);
             updateCollisionMask();
         }
     }
@@ -163,6 +172,11 @@ namespace MWPhysics
         mPositionOffset = osg::Vec3f();
         mStandingOnPtr = nullptr;
         mSkipSimulation = true;
+        mLandingMovement.reset();
+        ++mLandingMovementGeneration;
+        mActorPassThrough.reset();
+        ++mActorPassThroughGeneration;
+        mMovementIntent = false;
     }
 
     void Actor::setSimulationPosition(const osg::Vec3f& position)
@@ -215,6 +229,10 @@ namespace MWPhysics
     {
         std::scoped_lock lock(mPositionMutex);
         mPositionOffset += offset;
+        mLandingMovement.reset();
+        ++mLandingMovementGeneration;
+        mActorPassThrough.reset();
+        ++mActorPassThroughGeneration;
     }
 
     osg::Vec3f Actor::applyOffsetChange()
@@ -278,6 +296,53 @@ namespace MWPhysics
     void Actor::setInertialForce(const osg::Vec3f& force)
     {
         mForce = force;
+    }
+
+    void Actor::getLandingMovement(EldenCombat::LandingMovement& movement, std::uint64_t& generation) const
+    {
+        std::scoped_lock lock(mPositionMutex);
+        movement = mLandingMovement;
+        generation = mLandingMovementGeneration;
+    }
+
+    void Actor::setLandingMovement(const EldenCombat::LandingMovement& movement, std::uint64_t generation)
+    {
+        std::scoped_lock lock(mPositionMutex);
+        // A teleport or scripted displacement can happen while physics is running.
+        // Never restore the old position's momentum from an outstanding result.
+        if (generation == mLandingMovementGeneration)
+            mLandingMovement = movement;
+    }
+
+    void Actor::clearLandingMovement()
+    {
+        std::scoped_lock lock(mPositionMutex);
+        mLandingMovement.reset();
+        ++mLandingMovementGeneration;
+    }
+
+    void Actor::getActorPassThrough(ActorPassThrough& state, std::uint64_t& generation) const
+    {
+        std::scoped_lock lock(mPositionMutex);
+        state = mActorPassThrough;
+        generation = mActorPassThroughGeneration;
+    }
+
+    bool Actor::setActorPassThrough(const ActorPassThrough& state, std::uint64_t generation)
+    {
+        std::scoped_lock lock(mPositionMutex);
+        if (generation != mActorPassThroughGeneration)
+            return false;
+        mActorPassThrough = state;
+        return true;
+    }
+
+    void Actor::clearActorPassThrough()
+    {
+        std::scoped_lock lock(mPositionMutex);
+        mActorPassThrough.reset();
+        ++mActorPassThroughGeneration;
+        mMovementIntent = false;
     }
 
     void Actor::setOnGround(bool grounded)
