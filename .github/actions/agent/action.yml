@@ -70,7 +70,7 @@ runs:
           echo "tools=Read(./**),Grep,Glob,Edit(./**)"
         } >> "$GITHUB_OUTPUT"
 
-    - uses: anthropics/claude-code-action@d535f5172dec02b204866b393d6b20b9b2aaf98d # v1.0.266
+    - uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
       id: agent
       env:
         # The scrub leaves GitHub tokens, which the sandbox's `credentials` takes out.
